@@ -2,26 +2,26 @@
 
 A multi-user AI agent server in Rust: many agents in one small process, durable sessions in SQLite or Postgres, streaming answers over one JSON-RPC/SSE endpoint, and tools over MCP.
 
-[![test](https://github.com/xiant10/agent-ti/actions/workflows/test.yml/badge.svg)](https://github.com/xiant10/agent-ti/actions/workflows/test.yml)
+[![test](https://github.com/tactenai/agent-ti/actions/workflows/test.yml/badge.svg)](https://github.com/tactenai/agent-ti/actions/workflows/test.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 ![Rust](https://img.shields.io/badge/Rust-2024-dea584.svg)
 
 ## Why agent-ti
 
-- **Small and fast under load.** In a side-by-side load test against its TypeScript sibling [agent-pi](https://github.com/xiant10/agent-pi), same agent and mock model, it used a seventh of agent-pi's memory at 100 users, peaked at twice its throughput, and failed no turns up to 1,600 users ([numbers below](#performance)).
+- **Small and fast under load.** In a side-by-side load test against its TypeScript sibling [agent-pi](https://github.com/tactenai/agent-pi), same agent and mock model, it used a seventh of agent-pi's memory at 100 users, peaked at twice its throughput, and failed no turns up to 1,600 users ([numbers below](#performance)).
 - **Work survives a crash.** Sessions, turns and tool calls are journaled as they happen. The test suite kills the process with SIGKILL mid-model-call and mid-tool-call, and checks that the session resumes, and that a tool not safe to repeat isn't.
 - **Many agents per process.** One host file loads several agents, each with its own store, at `/agents/{name}/agent`.
 - **A drop-in for agent-pi.** It reads the same `agent.json` (models, profiles, skills, MCP servers, plugins) and speaks the same protocol, so clients and configs move between the two.
 - **Built for chat and voice.** Streaming text, speakable `speech` sentences for TTS, steer and interrupt (barge-in), background sub-agents, and images in prompts.
 
-agent-ti is part of [t10](https://github.com/xiant10/t10-quickstart), a platform for running AI agents for a team, but runs on its own.
+agent-ti is part of [t10](https://github.com/tactenai/t10-quickstart), a platform for running AI agents for a team, but runs on its own.
 
 ## Quick start
 
 You need Docker. This starts agent-ti with three demo agents and a test fixture that plays the model, an MCP tool server and a token issuer, so no model key is needed.
 
 ```bash
-git clone https://github.com/xiant10/agent-ti && cd agent-ti
+git clone https://github.com/tactenai/agent-ti && cd agent-ti
 docker compose up -d --build            # agent-ti on :28120, the fixture on :28121 (the first build takes a few minutes)
 TOKEN=$(curl -s localhost:28121/token | sed 's/.*"token":"\([^"]*\)".*/\1/')
 RPC=(-s localhost:28120/agent -H "authorization: Bearer $TOKEN" -H 'content-type: application/json')
@@ -30,7 +30,7 @@ curl -N "${RPC[@]}" -H 'accept: text/event-stream' \
   -d '{"jsonrpc":"2.0","id":2,"method":"session.prompt","params":{"sessionId":"'$SID'","requestId":"r1","input":"say hello"}}'
 ```
 
-The answer streams back as `text.delta` events, then `message.end` and the result. The fixture's model repeats what follows "say". For a real model, point `models` in an agent's `agent.json` at any OpenAI-compatible endpoint, and `auth` in the host file at your JWT issuer's JWKS: see [Configuration](docs/configuration.md). The demo agents are in [`deploy/k8s/overlays/smoke/agents/`](deploy/k8s/overlays/smoke/agents/), and the protocol is [agent-pi's](https://github.com/xiant10/agent-pi#protocol).
+The answer streams back as `text.delta` events, then `message.end` and the result. The fixture's model repeats what follows "say". For a real model, point `models` in an agent's `agent.json` at any OpenAI-compatible endpoint, and `auth` in the host file at your JWT issuer's JWKS: see [Configuration](docs/configuration.md). The demo agents are in [`deploy/k8s/overlays/smoke/agents/`](deploy/k8s/overlays/smoke/agents/), and the protocol is [agent-pi's](https://github.com/tactenai/agent-pi#protocol).
 
 ## Performance
 
