@@ -93,6 +93,14 @@ What's different in results:
 
 agent-pi's events, plus `greeting.delta` on a streamed `session.greet`. Events are kept in SQLite, so `Last-Event-ID` resumes across a restart, except text and thinking deltas, which come from memory; a reply in progress at a crash is run again.
 
+## A failed run
+
+A run that fails says why in words a person can act on, and keeps saying it:
+
+- Its `error` event's `message` is the reason, such as the model service refusing the deployment's API key, a used-up quota, an image the model can't read, a conversation too long for the model, or the model not answering; its `code` names the kind (`KeyRejected`, `QuotaExceeded`, `ImageRefused`, `ContextOverflow`, `Unavailable`, …).
+- `session.messages` lists, after that turn's request, an assistant message with empty `text`, `stopReason: "error"` and the reason as `error`. It's stored as a `record` (source `run`), so the model never sees it in a later turn, and the archive leaves it out.
+- A model answer carrying `X-Should-Retry: false`, as ai-gateway marks a provider rejecting its key or a used-up quota, is never retried, whatever its status: the run fails at once. Other `408`, `425`, `429`, `5xx` and `529` answers are retried as `durable.retry` says, before any text was shown.
+
 ## Errors
 
 A JSON-RPC error `{"jsonrpc": "2.0", "id": …, "error": {"code", "message"}}` with an HTTP status. The codes match agent-pi's.

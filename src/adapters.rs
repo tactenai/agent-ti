@@ -296,6 +296,12 @@ async fn model_attempt(
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.trim().parse::<u64>().ok())
             .map(Duration::from_secs);
+        // The gateway marks an answer a retry can't fix: a rejected key, a used-up quota.
+        let no_retry = response
+            .headers()
+            .get("x-should-retry")
+            .and_then(|v| v.to_str().ok())
+            == Some("false");
         let body = response.text().await.unwrap_or_default();
         if status == reqwest::StatusCode::PAYLOAD_TOO_LARGE || context_overflow(&body) {
             return Err(Failure::fatal(
@@ -308,8 +314,19 @@ async fn model_attempt(
         // with that, never retried, so the person knows to resend without it.
         if status == reqwest::StatusCode::BAD_REQUEST && body.to_lowercase().contains("image") {
             detail = format!("the model couldn't read an image ({detail})");
+            return Err(Failure::fatal(ExecutionError::ImageRefused, detail));
         }
-        return Err(if retryable_status(status) {
+        // Credentials refused, by the provider behind the gateway (its 502 marked not worth
+        // retrying) or by whatever answered directly.
+        if matches!(status.as_u16(), 401 | 403)
+            || (no_retry && status == reqwest::StatusCode::BAD_GATEWAY)
+        {
+            return Err(Failure::fatal(ExecutionError::KeyRejected, detail));
+        }
+        if no_retry && status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return Err(Failure::fatal(ExecutionError::QuotaExceeded, detail));
+        }
+        return Err(if retryable_status(status) && !no_retry {
             Failure {
                 after,
                 ..Failure::transient(detail)

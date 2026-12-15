@@ -68,6 +68,7 @@ fn done(messages: Vec<agent_ti_core::Message>) -> Completion {
         status: "completed".into(),
         messages,
         error: None,
+        code: None,
         input_tokens: 0,
         output_tokens: 0,
         message_id: None,
@@ -904,4 +905,36 @@ async fn a_prompts_images_stay_beside_it_and_go_with_the_session() {
             .len(),
         0
     );
+}
+
+#[tokio::test]
+async fn a_failed_runs_reason_is_in_the_transcript_and_other_records_are_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&dir.path().join("assistant.sqlite")).await;
+    let s = scope("a", "alice");
+    let id = "assistant.r0.failed";
+    store.create(create(s.clone(), id, "create")).await.unwrap();
+    store.admit(submit(s.clone(), id, "ask")).await.unwrap();
+    let work = claim_next(&store).await.unwrap();
+    // A plugin's record stays out of the transcript, as before.
+    store
+        .history_record(&s, id, "audit", "note", &json!({"x": 1}))
+        .await
+        .unwrap();
+    let reason = "The model service refused this deployment's API key.";
+    let failed = Completion {
+        status: "failed".into(),
+        error: Some(reason.into()),
+        code: Some("KeyRejected".into()),
+        ..done(vec![agent_ti_core::Message::record(FAILURE_SOURCE, reason)])
+    };
+    store.finish(&work, failed).await.unwrap();
+    let page = store.transcript(&s, id, i64::MAX, 10).await.unwrap();
+    let roles: Vec<(&str, Option<&str>)> = page
+        .entries
+        .iter()
+        .map(|e| (e.message.role.as_str(), e.message.source.as_deref()))
+        .collect();
+    assert_eq!(roles, [("user", None), ("record", Some(FAILURE_SOURCE))]);
+    assert_eq!(page.entries[1].message.content, reason);
 }

@@ -54,6 +54,7 @@ fn done(text: &str) -> Completion {
         status: "completed".into(),
         messages: vec![Message::text("assistant", text)],
         error: None,
+        code: None,
         input_tokens: 0,
         output_tokens: 0,
         message_id: None,

@@ -28,6 +28,18 @@ async fn complete(State(script): State<Script>) -> Response {
         *requests
     };
     let (status, body) = script.replies[(n - 1).min(script.replies.len() - 1)];
+    // A body starting "no-retry:" is the gateway's answer a retry can't fix.
+    if let Some(body) = body.strip_prefix("no-retry:") {
+        return (
+            status,
+            [
+                ("content-type", "application/json"),
+                ("x-should-retry", "false"),
+            ],
+            body,
+        )
+            .into_response();
+    }
     (status, [("content-type", "text/event-stream")], body).into_response()
 }
 
@@ -153,7 +165,8 @@ async fn retries_stop_at_the_limit() {
 
 #[tokio::test]
 async fn a_refused_request_is_not_tried_again() {
-    let (reply, sink, requests) = run(vec![(StatusCode::UNAUTHORIZED, "no")], 3).await;
+    // A refused key is its own failure (a_provider_refusing_the_key_directly_is_a_rejected_key).
+    let (reply, sink, requests) = run(vec![(StatusCode::UNPROCESSABLE_ENTITY, "no")], 3).await;
     assert!(matches!(reply, Err(ExecutionError::Unavailable)));
     assert_eq!(requests, 1);
     assert!(sink.retries.is_empty());
@@ -177,4 +190,67 @@ async fn an_answer_cut_off_before_any_text_is_tried_again() {
         run(vec![(StatusCode::OK, empty), (StatusCode::OK, ANSWER)], 3).await;
     assert_eq!(reply.unwrap(), "Hello");
     assert_eq!(requests, 2);
+}
+
+#[tokio::test]
+async fn a_rejected_key_is_not_tried_again() {
+    // The gateway's 502 for a provider that refused its key, marked not worth retrying.
+    let (reply, sink, requests) = run(
+        vec![
+            (StatusCode::BAD_GATEWAY, r#"no-retry:{"error":{"message":"all providers failed for stream: provider returned HTTP 401"}}"#),
+            (StatusCode::OK, ANSWER),
+        ],
+        3,
+    )
+    .await;
+    assert_eq!(reply.unwrap_err(), ExecutionError::KeyRejected);
+    assert_eq!(requests, 1);
+    assert!(sink.retries.is_empty(), "{:?}", sink.retries);
+}
+
+#[tokio::test]
+async fn a_used_up_quota_is_not_tried_again() {
+    let (reply, sink, requests) = run(
+        vec![
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                r#"no-retry:{"error":{"message":"quota exceeded"}}"#,
+            ),
+            (StatusCode::OK, ANSWER),
+        ],
+        3,
+    )
+    .await;
+    assert_eq!(reply.unwrap_err(), ExecutionError::QuotaExceeded);
+    assert_eq!(requests, 1);
+    assert!(sink.retries.is_empty());
+}
+
+#[tokio::test]
+async fn a_provider_refusing_the_key_directly_is_a_rejected_key() {
+    let (reply, _, requests) = run(
+        vec![
+            (StatusCode::UNAUTHORIZED, "expired key"),
+            (StatusCode::OK, ANSWER),
+        ],
+        3,
+    )
+    .await;
+    assert_eq!(reply.unwrap_err(), ExecutionError::KeyRejected);
+    assert_eq!(requests, 1);
+}
+
+#[tokio::test]
+async fn a_bad_gateway_without_the_mark_is_still_tried_again() {
+    let (reply, sink, requests) = run(
+        vec![
+            (StatusCode::BAD_GATEWAY, "upstream down"),
+            (StatusCode::OK, ANSWER),
+        ],
+        3,
+    )
+    .await;
+    assert_eq!(reply.unwrap(), "Hello");
+    assert_eq!(requests, 2);
+    assert_eq!(sink.retries.len(), 1);
 }

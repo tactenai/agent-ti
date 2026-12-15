@@ -73,6 +73,7 @@ async fn say(store: &AgentStore, user: &str, id: &str, key: &str) {
         status: "completed".into(),
         messages: vec![],
         error: None,
+        code: None,
         input_tokens: 0,
         output_tokens: 0,
         message_id: None,

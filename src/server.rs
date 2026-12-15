@@ -1371,6 +1371,14 @@ async fn rpc(host: Arc<Host>, name: Option<String>, headers: HeaderMap, body: By
                     .entries
                     .into_iter()
                     .map(|e| {
+                        // A failed run's reason: that turn's answer, with only an error.
+                        if e.message.role == "record" {
+                            let mut value = json!({"id":e.sequence,"sequence":e.sequence,"role":"assistant","text":"","stopReason":"error","error":e.message.content});
+                            if let Some(at) = e.created_at {
+                                value["at"] = json!(at);
+                            }
+                            return value;
+                        }
                         let mut value = json!({"id":e.sequence,"sequence":e.sequence,"role":e.message.role,"text":e.message.content,"toolCalls":e.message.tool_calls,"callId":e.message.tool_call_id,"stopReason":if e.status=="cancelled"{"aborted"}else{"stop"}});
                         if e.message.role == "tool" {
                             value["name"] = json!(e.message.tool_call_id.as_ref().and_then(|id| tool_names.get(id)).cloned().unwrap_or_default());

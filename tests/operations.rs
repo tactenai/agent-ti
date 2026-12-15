@@ -60,6 +60,7 @@ fn done(tokens: (u64, u64)) -> Completion {
         status: "completed".into(),
         messages: vec![Message::text("assistant", "hi")],
         error: None,
+        code: None,
         input_tokens: tokens.0,
         output_tokens: tokens.1,
         message_id: None,
@@ -425,6 +426,7 @@ async fn a_run_that_ends_badly_keeps_what_it_spent_and_a_replay_adds_nothing() {
         status: "failed".into(),
         messages: vec![],
         error: Some("the provider went away".into()),
+        code: None,
         ..done((0, 0))
     };
     store.finish(&work, failed).await.unwrap();

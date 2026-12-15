@@ -207,11 +207,18 @@ pub struct NewImage {
     pub mime_type: String,
     pub data: String,
 }
+/// The source of the `record` a failed run leaves: the model never sees it, and the transcript
+/// shows it as that turn's answer, an assistant message with only an `error`.
+pub const FAILURE_SOURCE: &str = "run";
 #[derive(Clone)]
 pub struct Completion {
     pub status: String,
     pub messages: Vec<Message>,
+    /// Why a failed run failed, in words for the person: the `error` event's `message`.
     pub error: Option<String>,
+    /// The failure's kind for clients that branch on it: the `error` event's `code`. Without it,
+    /// the code is the error text.
+    pub code: Option<String>,
     pub input_tokens: u64,
     pub output_tokens: u64,
     /// The final model message's ID, which its live deltas carried.

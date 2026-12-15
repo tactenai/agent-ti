@@ -498,7 +498,7 @@ impl AgentStore {
         owned(&mut conn, s, id).await?;
         let limit = limit.clamp(1, 100) as usize;
         // Messages no command wrote (a plugin's history, a task's note) have no turn.
-        let rows=sqlx::query("SELECT m.sequence,m.payload,COALESCE(c.turn_id,''),COALESCE(c.request_key,''),COALESCE(c.status,'completed'),m.created_at,CASE WHEN m.position=0 THEN c.input_tokens END,CASE WHEN m.position=0 THEN c.output_tokens END FROM messages m LEFT JOIN commands c USING(tenant_id,agent_id,session_id,command_id) WHERE m.tenant_id=$1 AND m.agent_id=$2 AND m.session_id=$3 AND m.sequence<$4 AND json_extract(m.payload,'$.role')<>'record' ORDER BY m.sequence DESC LIMIT $5")
+        let rows=sqlx::query("SELECT m.sequence,m.payload,COALESCE(c.turn_id,''),COALESCE(c.request_key,''),COALESCE(c.status,'completed'),m.created_at,CASE WHEN m.position=0 THEN c.input_tokens END,CASE WHEN m.position=0 THEN c.output_tokens END FROM messages m LEFT JOIN commands c USING(tenant_id,agent_id,session_id,command_id) WHERE m.tenant_id=$1 AND m.agent_id=$2 AND m.session_id=$3 AND m.sequence<$4 AND (json_extract(m.payload,'$.role')<>'record' OR json_extract(m.payload,'$.source')='run') ORDER BY m.sequence DESC LIMIT $5")
             .bind(&s.tenant_id).bind(&s.agent_id).bind(id).bind(before).bind((limit+1) as i64).fetch_all(&mut *conn).await.map_err(db)?;
         let has_more = rows.len() > limit;
         let mut entries = rows
@@ -1395,12 +1395,13 @@ impl AgentStore {
                 let end = json!({"type":"message.end","turnId":w.turn_id,"messageId":message_id,"text":text,"stopReason":stop,"utf16Length":text.encode_utf16().count()});
                 event(&mut tx, &mut out, &w.scope, &w.session_id, end).await?;
                 if let Some(error) = &completion.error {
+                    let code = completion.code.as_ref().unwrap_or(error);
                     event(
                         &mut tx,
                         &mut out,
                         &w.scope,
                         &w.session_id,
-                        json!({"type":"error","turnId":w.turn_id,"code":error,"message":error}),
+                        json!({"type":"error","turnId":w.turn_id,"code":code,"message":error}),
                     )
                     .await?;
                 }

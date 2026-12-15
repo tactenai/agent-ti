@@ -257,6 +257,13 @@ pub enum ExecutionError {
     InvalidToolRound,
     ToolRoundLimit,
     Unavailable,
+    /// The model service refused this deployment's credentials: a provider rejected the
+    /// gateway's key, or the gateway rejected the runtime's. Retrying won't help.
+    KeyRejected,
+    /// The deployment's model quota is used up; retrying won't help until it resets.
+    QuotaExceeded,
+    /// The model couldn't read an image the person sent.
+    ImageRefused,
     UnknownOutcome,
     MissingArtifact,
     Denied,

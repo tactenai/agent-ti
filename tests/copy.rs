@@ -88,6 +88,7 @@ async fn a_sqlite_store_moves_into_postgres_and_reads_back_the_same() {
                         Message::text("assistant", "We chose the blue plan."),
                     ],
                     error: None,
+                    code: None,
                     input_tokens: 3,
                     output_tokens: 4,
                     message_id: None,

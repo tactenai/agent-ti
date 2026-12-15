@@ -172,6 +172,24 @@ pub(crate) fn error(e: StoreError) -> ExecutionError {
         _ => ExecutionError::Unavailable,
     }
 }
+/// Why a run failed, for the person who asked: what happened, and what to do about it.
+fn failure_reason(e: &ExecutionError) -> &'static str {
+    match e {
+        ExecutionError::KeyRejected => {
+            "The model service refused this deployment's API key, so this can't be answered. An administrator needs to check the model key."
+        }
+        ExecutionError::QuotaExceeded => {
+            "This deployment's model quota is used up, so this can't be answered until it resets or an administrator raises it."
+        }
+        ExecutionError::ImageRefused => {
+            "The model couldn't read an image in this message. Send it again without the image, or with another one."
+        }
+        ExecutionError::ContextOverflow | ExecutionError::ContextLimit => {
+            "This conversation is too long for the model. Start a new conversation."
+        }
+        _ => "The model didn't answer. Try again in a moment.",
+    }
+}
 /// Why a run failed whose own data the store refused.
 const UNSAVEABLE: &str =
     "This message couldn't be saved, so it has no answer. Other messages aren't affected.";
@@ -1357,6 +1375,7 @@ async fn process(host: Arc<Host>, agent: Arc<Agent>, work: Work, token: Cancella
             status: status.into(),
             messages,
             error,
+            code: None,
             input_tokens: tokens.0,
             output_tokens: tokens.1,
             message_id: None,
@@ -1379,7 +1398,13 @@ async fn process(host: Arc<Host>, agent: Arc<Agent>, work: Work, token: Cancella
                 Ok(r) => done("completed", r.messages, None, (r.input_tokens, r.output_tokens)),
                 Err(e) => {
                     tracing::warn!(agent = %agent.name, session_id = %work.session_id, error = ?e, "run failed");
-                    done("failed", vec![], Some(format!("{e:?}")), (0, 0))
+                    // The reason stays in the conversation as a record, which the model never sees.
+                    let reason = failure_reason(&e);
+                    let record = Message::record(agent_ti_store::FAILURE_SOURCE, reason);
+                    Completion {
+                        code: Some(format!("{e:?}")),
+                        ..done("failed", vec![record], Some(reason.into()), (0, 0))
+                    }
                 }
             },
             _ = token.cancelled() => done("cancelled", vec![], None, (0, 0)),
@@ -1724,4 +1749,28 @@ pub(crate) async fn model_token(
         .as_ref()?
         .model_token(&agent.store, &work.session_id)
         .await
+}
+
+#[cfg(test)]
+mod failure_reasons {
+    use super::*;
+
+    #[test]
+    fn each_failure_says_what_to_do() {
+        let key = failure_reason(&ExecutionError::KeyRejected);
+        assert!(
+            key.contains("API key") && key.contains("administrator"),
+            "{key}"
+        );
+        assert!(failure_reason(&ExecutionError::QuotaExceeded).contains("quota"));
+        assert!(failure_reason(&ExecutionError::ImageRefused).contains("image"));
+        assert!(failure_reason(&ExecutionError::ContextOverflow).contains("too long"));
+        assert_eq!(
+            failure_reason(&ExecutionError::ContextLimit),
+            failure_reason(&ExecutionError::ContextOverflow)
+        );
+        assert!(failure_reason(&ExecutionError::Unavailable).contains("Try again"));
+        // Never the bare name the run's code carries.
+        assert!(!failure_reason(&ExecutionError::Unavailable).contains("Unavailable"));
+    }
 }
