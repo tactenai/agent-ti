@@ -1,5 +1,7 @@
 # agent-ti
 
+> **Part of [t10](https://github.com/tactenai/t10)**, the self-hosted platform for AI agents that act for a whole team, each with the permissions of the person who asked. Start there to run everything in about five minutes, and star it if it helps.
+
 A multi-user AI agent server in Rust: many agents in one small process, durable sessions in SQLite or Postgres, streaming answers over one JSON-RPC/SSE endpoint, and tools over MCP.
 
 [![test](https://github.com/tactenai/agent-ti/actions/workflows/test.yml/badge.svg)](https://github.com/tactenai/agent-ti/actions/workflows/test.yml)
@@ -14,7 +16,7 @@ A multi-user AI agent server in Rust: many agents in one small process, durable 
 - **A drop-in for agent-pi.** It reads the same `agent.json` (models, profiles, skills, MCP servers, plugins) and speaks the same protocol, so clients and configs move between the two.
 - **Built for chat and voice.** Streaming text, speakable `speech` sentences for TTS, steer and interrupt (barge-in), background sub-agents, and images in prompts.
 
-agent-ti is part of [t10](https://github.com/tactenai/t10-quickstart), a platform for running AI agents for a team, but runs on its own.
+agent-ti is part of [t10](https://github.com/tactenai/t10), a platform for running AI agents for a team, but runs on its own.
 
 ## Quick start
 
