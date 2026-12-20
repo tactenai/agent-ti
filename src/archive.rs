@@ -682,6 +682,27 @@ mod tests {
     }
 
     #[test]
+    fn an_archived_tool_result_counts_its_picture_and_holds_none() {
+        let msg = Message {
+            images: vec![ImageRef {
+                id: "shot".into(),
+                mime_type: "image/png".into(),
+                data: Some("iVBORw0KGgo".into()),
+            }],
+            ..Message::tool(
+                "call_1",
+                agent_ti_core::ToolOutcome::ok("{\"path\":\".browser/shot.png\"}"),
+            )
+        };
+        let text = archived_text(&msg);
+        assert_eq!(
+            text,
+            "{\"path\":\".browser/shot.png\"}\n[image omitted: image/png]"
+        );
+        assert!(!text.contains("iVBOR"));
+    }
+
+    #[test]
     fn an_archived_message_keeps_its_files_notes_and_none_of_their_text() {
         let msg = Message {
             files: vec![agent_ti_core::FileRef {

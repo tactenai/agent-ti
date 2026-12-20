@@ -204,6 +204,7 @@ async fn before_prompt_answers_without_model_and_model_sees_exchange_in_next_tur
         max_parallel_tools: 1,
         end_turn_tools: vec![],
         first_tool: None,
+        tool_images: false,
     };
     let res = execute(&spec, history, vec![], &script, &MockTools::new(), 4096)
         .await
@@ -717,6 +718,7 @@ async fn model_and_tool_hooks_pipeline() {
         max_parallel_tools: 2,
         end_turn_tools: vec![],
         first_tool: None,
+        tool_images: false,
     };
 
     let history = vec![Message::text("user", "Do it")];

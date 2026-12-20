@@ -133,6 +133,40 @@ fn a_tool_loop_is_sent_as_tool_use_and_tool_result_blocks() {
     assert!(body.get("tool_choice").is_none());
 }
 
+// A tool result with a picture is content blocks: its text, then the image as base64.
+#[test]
+fn a_tool_results_picture_is_an_image_block_inside_it() {
+    let mut messages = tool_loop();
+    let shot = Message {
+        images: vec![agent_ti_core::ImageRef {
+            id: String::new(),
+            mime_type: "image/png".into(),
+            data: Some("iVBORw0KGgo=".into()),
+        }],
+        ..Message::tool("toolu_1", ToolOutcome::ok("saved .browser/shot.png"))
+    };
+    let at = messages
+        .iter()
+        .position(|m| m.tool_call_id.as_deref() == Some("toolu_1"))
+        .unwrap();
+    messages[at] = shot;
+    let body = messages_wire::body("m", &request(messages, false), "off", None);
+    let result = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|m| m["content"].as_array().cloned().unwrap_or_default())
+        .find(|b| b["type"] == "tool_result" && b["tool_use_id"] == "toolu_1")
+        .unwrap();
+    assert_eq!(
+        result["content"],
+        json!([
+            {"type": "text", "text": "saved .browser/shot.png"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}},
+        ])
+    );
+}
+
 #[test]
 fn the_last_round_answers_in_text() {
     let body = messages_wire::body("m", &request(tool_loop(), true), "off", None);

@@ -1220,6 +1220,7 @@ async fn run(
         } else {
             profile.first_tool.clone()
         },
+        tool_images: model.images,
     };
     // Which summary the run starts from is a step of its own, so a replay after a restart starts
     // from the same history even when a newer summary has been placed since.

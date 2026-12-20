@@ -122,10 +122,29 @@ pub fn body(
                 push("assistant", blocks);
             }
             "tool" => {
+                // A result with pictures is content blocks: its text, then each image.
+                let images: Vec<Value> = m
+                    .images
+                    .iter()
+                    .filter_map(|i| {
+                        let data = i.data.as_ref()?;
+                        Some(json!({"type": "image", "source": {"type": "base64", "media_type": i.mime_type, "data": data}}))
+                    })
+                    .collect();
+                let content = if images.is_empty() {
+                    json!(m.content)
+                } else {
+                    let mut blocks = vec![];
+                    if !m.content.is_empty() {
+                        blocks.push(json!({"type": "text", "text": m.content}));
+                    }
+                    blocks.extend(images);
+                    Value::Array(blocks)
+                };
                 let mut block = json!({
                     "type": "tool_result",
                     "tool_use_id": m.tool_call_id.clone().unwrap_or_default(),
-                    "content": m.content,
+                    "content": content,
                 });
                 if m.is_error {
                     block["is_error"] = json!(true);

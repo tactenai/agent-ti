@@ -43,6 +43,9 @@ pub struct ExecutionSpec {
     /// has to start by looking something up. It's an instruction, not a forced call, so a
     /// model can still answer without it.
     pub first_tool: Option<String>,
+    /// The model reads images, so pictures in tool results reach it; otherwise each becomes a
+    /// note in the result's text.
+    pub tool_images: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct ToolCall {
@@ -183,6 +186,7 @@ impl Message {
         Self {
             tool_call_id: Some(call_id.into()),
             is_error: outcome.is_error,
+            images: outcome.images,
             ..Self::text("tool", outcome.content)
         }
     }
@@ -207,20 +211,72 @@ pub struct ToolOutcome {
     pub content: String,
     #[serde(default)]
     pub is_error: bool,
+    /// Pictures the tool answered, such as a screenshot, with their bytes and no ID yet: the
+    /// store gives each one when it keeps the result.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageRef>,
 }
 impl ToolOutcome {
     pub fn ok(content: impl Into<String>) -> Self {
         Self {
             content: content.into(),
             is_error: false,
+            images: vec![],
         }
     }
     pub fn error(content: impl Into<String>) -> Self {
         Self {
             content: content.into(),
             is_error: true,
+            images: vec![],
         }
     }
+}
+
+/// The tool results, newest first, whose pictures reach the model, apart from the user messages'
+/// window: a browsing run never pushes a person's picture out of view.
+pub const TOOL_IMAGE_WINDOW: usize = 3;
+
+/// The note an image leaves in its message's text once it doesn't reach the model.
+pub fn omitted_image(mime_type: &str) -> String {
+    format!("[image omitted: {mime_type}]")
+}
+
+/// The messages as a model request sees them, as to tool results' pictures: the newest
+/// `TOOL_IMAGE_WINDOW` results that carry pictures with their bytes keep them, when the model
+/// reads images; every other picture of a tool result becomes a note in its text. User messages
+/// are left as they are.
+pub fn tool_image_view(messages: &[Message], reads_images: bool) -> Vec<Message> {
+    let mut out = messages.to_vec();
+    let mut kept = 0;
+    for m in out.iter_mut().rev() {
+        if m.role != "tool" || m.images.is_empty() {
+            continue;
+        }
+        let keep =
+            reads_images && kept < TOOL_IMAGE_WINDOW && m.images.iter().any(|i| i.data.is_some());
+        if keep {
+            kept += 1;
+        }
+        let mut notes = vec![];
+        m.images.retain(|i| {
+            if keep && i.data.is_some() {
+                true
+            } else {
+                notes.push(omitted_image(&i.mime_type));
+                false
+            }
+        });
+        if !notes.is_empty() {
+            let notes = notes.join(" ");
+            m.content = if m.content.is_empty() {
+                notes
+            } else {
+                format!("{}\n{notes}", m.content)
+            };
+        }
+    }
+    out
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ToolDescriptor {
@@ -465,7 +521,11 @@ pub async fn execute_with_hooks(
         let reply = model
             .generate(ModelRequest {
                 model: spec.model.clone(),
-                messages: context(&instructions, &transcript, budget)?,
+                messages: context(
+                    &instructions,
+                    &tool_image_view(&transcript, spec.tool_images),
+                    budget,
+                )?,
                 tools: tools.clone(),
                 max_output_tokens: spec.max_output_tokens,
                 answer_only: last && !tools.is_empty(),
@@ -600,5 +660,54 @@ mod thinking_tests {
         };
         let stored = serde_json::to_string(&reply).unwrap();
         assert_eq!(serde_json::from_str::<Message>(&stored).unwrap(), reply);
+    }
+}
+
+#[cfg(test)]
+mod tool_image_tests {
+    use super::*;
+
+    fn shot(n: u8) -> Message {
+        Message {
+            images: vec![ImageRef {
+                id: String::new(),
+                mime_type: "image/png".into(),
+                data: Some(format!("shot{n}")),
+            }],
+            ..Message::tool(&format!("c{n}"), ToolOutcome::ok(format!("screenshot {n}")))
+        }
+    }
+
+    // The newest three results with pictures keep them; an older one, and every one for a model
+    // that reads no images, has a note instead. A user's picture is the other window's.
+    #[test]
+    fn the_newest_three_tool_pictures_reach_the_model() {
+        let user = Message {
+            images: vec![ImageRef {
+                id: "u".into(),
+                mime_type: "image/jpeg".into(),
+                data: Some("photo".into()),
+            }],
+            ..Message::text("user", "look")
+        };
+        let messages = vec![user, shot(1), shot(2), shot(3), shot(4)];
+        let view = tool_image_view(&messages, true);
+        assert_eq!(view[0].images.len(), 1);
+        assert!(view[1].images.is_empty());
+        assert_eq!(view[1].content, "screenshot 1\n[image omitted: image/png]");
+        assert!(view[2..].iter().all(|m| m.images.len() == 1));
+        assert_eq!(
+            messages[1].images.len(),
+            1,
+            "the transcript itself keeps them"
+        );
+
+        let text_only = tool_image_view(&messages, false);
+        assert!(
+            text_only[1..]
+                .iter()
+                .all(|m| m.images.is_empty() && m.content.ends_with("[image omitted: image/png]"))
+        );
+        assert_eq!(text_only[0].images.len(), 1);
     }
 }
