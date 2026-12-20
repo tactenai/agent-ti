@@ -60,6 +60,43 @@ fn model_message(m: &Message) -> Value {
     }
     value
 }
+/// The Chat Completions messages for a request. A tool message takes only text there, so a tool
+/// result's pictures are named in its text (`[image 1 follows]`) and go, all of one round's, in
+/// one user message right after that round's tool messages.
+fn chat_messages(messages: &[Message]) -> Vec<Value> {
+    let mut out = Vec::with_capacity(messages.len());
+    let mut pending: Vec<Value> = vec![];
+    for (i, m) in messages.iter().enumerate() {
+        let mut value = model_message(m);
+        if m.role == "tool" {
+            let mut notes = vec![];
+            for image in &m.images {
+                if let Some(data) = &image.data {
+                    pending.push(json!({"type":"image_url","image_url":{"url":format!("data:{};base64,{data}", image.mime_type)}}));
+                    notes.push(format!("[image {} follows]", pending.len()));
+                }
+            }
+            if !notes.is_empty() {
+                let text = notes.join(" ");
+                value["content"] = json!(if m.content.is_empty() {
+                    text
+                } else {
+                    format!("{}\n{text}", m.content)
+                });
+            }
+        }
+        out.push(value);
+        let round_ends = messages.get(i + 1).is_none_or(|next| next.role != "tool");
+        if round_ends && !pending.is_empty() {
+            let mut parts = vec![
+                json!({"type":"text","text":"The pictures the tool results above name, in order."}),
+            ];
+            parts.append(&mut pending);
+            out.push(json!({"role":"user","content":parts}));
+        }
+    }
+    out
+}
 /// What a model request is sent with, beyond the messages.
 pub struct ModelCall<'a> {
     pub config: &'a ModelConfig,
@@ -177,7 +214,7 @@ pub async fn model(
 /// The Chat Completions request body.
 fn chat_body(call: &ModelCall<'_>, request: &ModelRequest) -> Value {
     let config = call.config;
-    let mut body = json!({"model":config.model_id,"messages":request.messages.iter().map(model_message).collect::<Vec<_>>(),"stream":true,"max_tokens":request.max_output_tokens});
+    let mut body = json!({"model":config.model_id,"messages":chat_messages(&request.messages),"stream":true,"max_tokens":request.max_output_tokens});
     if config.reasoning && call.thinking_level != "off" {
         body["reasoning_effort"] = json!(match call.thinking_level {
             "minimal" | "low" => "low",
@@ -830,25 +867,55 @@ pub async fn mcp_call(
     .await;
     match result {
         Err(message) => ToolOutcome::error(message),
-        Ok(result) => {
-            let blocks = result["content"].as_array().cloned().unwrap_or_default();
-            let text: Vec<String> = blocks
-                .iter()
-                .map(|b| match b["type"].as_str() {
-                    Some("text") => b["text"].as_str().unwrap_or("").to_owned(),
-                    _ => b.to_string(),
-                })
-                .collect();
-            let content = if text.is_empty() && result.get("structuredContent").is_some() {
-                result["structuredContent"].to_string()
-            } else {
-                text.join("\n")
-            };
-            ToolOutcome {
-                content,
-                is_error: result["isError"] == true,
+        Ok(result) => outcome_of(&result),
+    }
+}
+
+/// Image types a tool result may hand the model, as a prompt may.
+const TOOL_IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+/// The most one tool image may hold, decoded.
+const TOOL_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+
+/// A tool's MCP result as the model reads it: its text blocks joined, other blocks as their JSON,
+/// and its pictures as images, never as base64 text. A picture of another type, or over the
+/// limit, becomes a note.
+pub fn outcome_of(result: &Value) -> ToolOutcome {
+    let blocks = result["content"].as_array().cloned().unwrap_or_default();
+    let mut text: Vec<String> = vec![];
+    let mut images = vec![];
+    for b in &blocks {
+        match b["type"].as_str() {
+            Some("text") => text.push(b["text"].as_str().unwrap_or("").to_owned()),
+            Some("image") => {
+                let mime = b["mimeType"].as_str().unwrap_or("");
+                let data = b["data"].as_str().unwrap_or("");
+                let decoded = data.len() / 4 * 3;
+                if TOOL_IMAGE_TYPES.contains(&mime)
+                    && !data.is_empty()
+                    && decoded <= TOOL_IMAGE_BYTES
+                {
+                    images.push(ImageRef {
+                        id: String::new(),
+                        mime_type: mime.to_owned(),
+                        data: Some(data.to_owned()),
+                    });
+                } else {
+                    text.push(omitted_image(if mime.is_empty() { "image" } else { mime }));
+                }
             }
+            _ => text.push(b.to_string()),
         }
+    }
+    let content =
+        if text.is_empty() && images.is_empty() && result.get("structuredContent").is_some() {
+            result["structuredContent"].to_string()
+        } else {
+            text.join("\n")
+        };
+    ToolOutcome {
+        content,
+        is_error: result["isError"] == true,
+        images,
     }
 }
 
@@ -884,4 +951,57 @@ pub fn context_overflow(body: &str) -> bool {
     }
     let body = &body[..end];
     !NOT.is_match(body) && OVERFLOW.is_match(body)
+}
+
+#[cfg(test)]
+mod tool_image_tests {
+    use super::*;
+
+    // A picture of a type the model can't read, or past 5 MB, is a note; others are images, and
+    // none is text.
+    #[test]
+    fn a_tool_results_pictures_become_images_or_notes() {
+        let big = "A".repeat(8 * 1024 * 1024);
+        let out = outcome_of(&json!({"content": [
+            {"type": "text", "text": "done"},
+            {"type": "image", "data": "iVBORw0KGgo=", "mimeType": "image/png"},
+            {"type": "image", "data": "PHN2Zz4=", "mimeType": "image/svg+xml"},
+            {"type": "image", "data": big, "mimeType": "image/png"},
+        ]}));
+        assert_eq!(out.images.len(), 1);
+        assert_eq!(out.images[0].data.as_deref(), Some("iVBORw0KGgo="));
+        assert_eq!(
+            out.content,
+            "done\n[image omitted: image/svg+xml]\n[image omitted: image/png]"
+        );
+    }
+
+    // Chat Completions: the tool message names the picture, and one user message after the
+    // round's tool messages carries it.
+    #[test]
+    fn chat_completions_sends_a_rounds_pictures_after_its_tool_messages() {
+        let shot = Message {
+            images: vec![ImageRef {
+                id: String::new(),
+                mime_type: "image/png".into(),
+                data: Some("iVBORw0KGgo=".into()),
+            }],
+            ..Message::tool("c1", ToolOutcome::ok("saved"))
+        };
+        let out = chat_messages(&[
+            Message::text("user", "look"),
+            shot,
+            Message::tool("c2", ToolOutcome::ok("other")),
+            Message::text("assistant", "seen"),
+        ]);
+        assert_eq!(out.len(), 5);
+        assert_eq!(out[1]["content"], "saved\n[image 1 follows]");
+        assert_eq!(out[2]["role"], "tool");
+        assert_eq!(out[3]["role"], "user");
+        assert_eq!(
+            out[3]["content"][1]["image_url"]["url"],
+            "data:image/png;base64,iVBORw0KGgo="
+        );
+        assert_eq!(out[4]["role"], "assistant");
+    }
 }

@@ -203,6 +203,7 @@ async fn places_a_steer_after_the_current_tool_round() {
         max_parallel_tools: 1,
         end_turn_tools: vec![],
         first_tool: None,
+        tool_images: false,
     };
 
     let descriptors = vec![ToolDescriptor {

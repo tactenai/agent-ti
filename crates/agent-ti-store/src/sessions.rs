@@ -190,6 +190,26 @@ async fn message(
     }
     let seq: i64 = sqlx::query_scalar("UPDATE sessions SET next_message=next_message+1 WHERE tenant_id=$1 AND agent_id=$2 AND session_id=$3 RETURNING next_message")
         .bind(&s.tenant_id).bind(&s.agent_id).bind(session_id).fetch_one(&mut **tx).await.map_err(db)?;
+    // A tool result's pictures go beside the session, as a prompt's do, under a command ID of
+    // their own so they're never taken for the prompt's; the message keeps their IDs.
+    let with_ids;
+    let m = if m.role == "tool" && m.images.iter().any(|i| i.data.is_some()) {
+        let mut owned = m.clone();
+        for (i, image) in owned.images.iter_mut().enumerate() {
+            if let Some(data) = image.data.take() {
+                image.id = uuid::Uuid::new_v4().simple().to_string();
+                sqlx::query("INSERT INTO session_images(tenant_id,agent_id,session_id,image_id,command_id,position,mime_type,data,created_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)")
+                    .bind(&s.tenant_id).bind(&s.agent_id).bind(session_id)
+                    .bind(&image.id).bind(format!("{command_id}/tool/{position}")).bind(i as i64)
+                    .bind(&image.mime_type).bind(&data).bind(now_ms())
+                    .execute(&mut **tx).await.map_err(db)?;
+            }
+        }
+        with_ids = owned;
+        &with_ids
+    } else {
+        m
+    };
     sqlx::query("INSERT INTO messages(tenant_id,agent_id,session_id,sequence,command_id,position,payload,created_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8)")
         .bind(&s.tenant_id)
         .bind(&s.agent_id)

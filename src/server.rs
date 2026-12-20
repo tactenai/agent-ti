@@ -1382,6 +1382,12 @@ async fn rpc(host: Arc<Host>, name: Option<String>, headers: HeaderMap, body: By
                         let mut value = json!({"id":e.sequence,"sequence":e.sequence,"role":e.message.role,"text":e.message.content,"toolCalls":e.message.tool_calls,"callId":e.message.tool_call_id,"stopReason":if e.status=="cancelled"{"aborted"}else{"stop"}});
                         if e.message.role == "tool" {
                             value["name"] = json!(e.message.tool_call_id.as_ref().and_then(|id| tool_names.get(id)).cloned().unwrap_or_default());
+                            // A tool's pictures by count, type and ID, never their bytes.
+                            if !e.message.images.is_empty() {
+                                value["images"] = json!(e.message.images.len());
+                                value["imageTypes"] = json!(e.message.images.iter().map(|i| &i.mime_type).collect::<Vec<_>>());
+                                value["imageIds"] = json!(e.message.images.iter().map(|i| &i.id).collect::<Vec<_>>());
+                            }
                         }
                         if e.message.is_error {
                             value["isError"] = json!(true);

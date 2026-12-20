@@ -311,6 +311,7 @@ async fn test_dynamic_tool_activation_across_rounds() {
         max_parallel_tools: 1,
         end_turn_tools: vec![],
         first_tool: None,
+        tool_images: false,
     };
 
     let history = vec![Message::text("user", "Show my accounts")];

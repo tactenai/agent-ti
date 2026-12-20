@@ -10,7 +10,7 @@ pub const WINDOW: usize = 3;
 
 /// The note an image leaves in its message once it's out of the window, or gone.
 pub fn omitted(mime_type: &str) -> String {
-    format!("[image omitted: {mime_type}]")
+    agent_ti_core::omitted_image(mime_type)
 }
 
 /// Keeps the images of the newest `WINDOW` image-bearing user messages, with their bytes, and
@@ -21,15 +21,18 @@ pub async fn prepare(
     session_id: &str,
     messages: &mut [Message],
 ) -> StoreResult<()> {
-    let mut kept = 0;
+    // User messages and tool results each keep their own window; agent_ti_core's view applies
+    // the tool results' again on every round, with the pictures this run adds.
+    let (mut kept, mut kept_tool) = (0, 0);
     for m in messages.iter_mut().rev() {
-        if m.role != "user" || m.images.is_empty() {
+        if m.images.is_empty() {
             continue;
         }
-        if kept < WINDOW {
-            kept += 1;
-        } else {
-            to_notes(m);
+        match m.role.as_str() {
+            "user" if kept < WINDOW => kept += 1,
+            "tool" if kept_tool < agent_ti_core::TOOL_IMAGE_WINDOW => kept_tool += 1,
+            "user" | "tool" => to_notes(m),
+            _ => {}
         }
     }
     fill(agent, scope, session_id, messages).await

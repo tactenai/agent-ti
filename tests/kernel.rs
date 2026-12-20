@@ -64,6 +64,7 @@ fn spec() -> ExecutionSpec {
         max_parallel_tools: 4,
         end_turn_tools: vec![],
         first_tool: None,
+        tool_images: false,
     }
 }
 #[tokio::test]
