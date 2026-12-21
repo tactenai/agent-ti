@@ -121,4 +121,4 @@ A JSON-RPC error `{"jsonrpc": "2.0", "id": …, "error": {"code", "message"}}` w
 
 ## Docs for coding agents
 
-`POST /docs/mcp` serves this repo's docs for people building on t10, over MCP and with no token, as the workspace's [docs contract](../../contracts/docs/README.md) describes. `agent-ti docs <addr>` serves only that route, for the contract's suite.
+`POST /docs/mcp` serves this repo's docs for people building on t10, over MCP and with no token, as the workspace's [docs contract](../../contracts/docs/README.md) describes. `agent-ti docs <addr>` serves only that route, for the contract's suite. It speaks `2026-07-28` and the four versions before it, by the workspace's [MCP contract](../../contracts/mcp/README.md).
