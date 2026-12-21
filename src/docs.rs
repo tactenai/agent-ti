@@ -15,10 +15,11 @@ use axum::{
 use regex::Regex;
 use serde_json::{Value, json};
 
+use crate::mcp_protocol::{self, Incoming, Request};
+
 pub const ROUTE: &str = "/docs/mcp";
 const COMPONENT: &str = "agent-ti";
 const SUMMARY: &str = "agent-pi's runtime in Rust: several agents per process from the same agent.json, skills and plugin hooks, reached over the /agent contract at /agents/<name>/agent, with SQLite storage.";
-const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_BODY: usize = 64 * 1024;
 
 #[derive(Clone)]
@@ -204,33 +205,30 @@ async fn handle(method: Method, headers: HeaderMap, body: Bytes) -> Response {
     if body.len() > MAX_BODY {
         return (StatusCode::PAYLOAD_TOO_LARGE, "too large").into_response();
     }
-    let Ok(m) = serde_json::from_slice::<Value>(&body) else {
-        return reply(
-            StatusCode::BAD_REQUEST,
-            json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "the body isn't a JSON-RPC message"}}),
-        );
+    let request = match mcp_protocol::read(&body, &headers) {
+        Incoming::Request(request) => request,
+        Incoming::Notification => return StatusCode::ACCEPTED.into_response(),
+        Incoming::Refused(status, error) => {
+            return reply(
+                StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST),
+                error,
+            );
+        }
     };
-    let id = m.get("id").cloned().unwrap_or(Value::Null);
-    if id.is_null() {
-        return StatusCode::ACCEPTED.into_response();
-    }
-    let method = m.get("method").and_then(Value::as_str);
-    if m.get("jsonrpc").and_then(Value::as_str) != Some("2.0") || method.is_none() {
-        return reply(
-            StatusCode::OK,
-            json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32600, "message": "not a JSON-RPC 2.0 request"}}),
-        );
-    }
-    let params = m.get("params").cloned().unwrap_or(Value::Null);
-    match answer(method.unwrap_or_default(), &params) {
+    match answer(&request) {
         Ok(result) => reply(
             StatusCode::OK,
-            json!({"jsonrpc": "2.0", "id": id, "result": result}),
+            json!({"jsonrpc": "2.0", "id": request.id, "result": result}),
         ),
-        Err((code, message)) => reply(
-            StatusCode::OK,
-            json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}),
-        ),
+        Err((code, message)) => {
+            // The current version answers a method the server doesn't have with 404.
+            let status = if code == -32601 && request.current {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::OK
+            };
+            reply(status, mcp_protocol::error(&request.id, code, &message))
+        }
     }
 }
 
@@ -271,31 +269,35 @@ fn tools() -> Value {
     ])
 }
 
-fn answer(method: &str, params: &Value) -> Result<Value, (i64, String)> {
+fn answer(request: &Request) -> Result<Value, (i64, String)> {
     let s = served();
-    match method {
-        "initialize" => {
-            let asked = params
-                .get("protocolVersion")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let protocol = VERSIONS
-                .iter()
-                .find(|v| **v == asked)
-                .unwrap_or(&VERSIONS[0]);
-            Ok(json!({
-                "protocolVersion": protocol,
-                "capabilities": {"tools": {}, "resources": {}},
-                "serverInfo": {"name": COMPONENT, "title": format!("{COMPONENT} docs"), "version": version()},
-                "instructions": format!("The docs of {COMPONENT} for people building on t10. Start with docs_overview, then docs_search or docs_read."),
-            }))
-        }
-        "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({"tools": tools()})),
+    let (params, current) = (&request.params, request.current);
+    // What it lists is the same for everyone, so anyone may keep it.
+    let listed = |result: Value| Ok(mcp_protocol::result_for(current, result, true));
+    let info =
+        json!({"name": COMPONENT, "title": format!("{COMPONENT} docs"), "version": version()});
+    let capabilities = json!({"tools": {}, "resources": {}});
+    let instructions = format!(
+        "The docs of {COMPONENT} for people building on t10. Start with docs_overview, then docs_search or docs_read."
+    );
+    match request.method.as_str() {
+        "initialize" if !current => Ok(json!({
+            "protocolVersion": mcp_protocol::handshake_version(params["protocolVersion"].as_str().unwrap_or_default()),
+            "capabilities": capabilities,
+            "serverInfo": info,
+            "instructions": instructions,
+        })),
+        "ping" if !current => Ok(json!({})),
+        "server/discover" if current => listed(json!({
+            "supportedVersions": mcp_protocol::VERSIONS,
+            "capabilities": capabilities,
+            "instructions": instructions,
+            "_meta": {"io.modelcontextprotocol/serverInfo": info},
+        })),
+        "tools/list" => listed(json!({"tools": tools()})),
         "tools/call" => {
-            let name = params
-                .get("name")
-                .and_then(Value::as_str)
+            let name = params["name"]
+                .as_str()
                 .ok_or((-32602, "params need a tool name".to_owned()))?;
             let args = params
                 .get("arguments")
@@ -304,24 +306,23 @@ fn answer(method: &str, params: &Value) -> Result<Value, (i64, String)> {
             if !args.is_object() {
                 return Err((-32602, "arguments must be an object".to_owned()));
             }
-            call(s, name, &args)
+            call(s, name, &args).map(|out| mcp_protocol::result_for(current, out, false))
         }
-        "resources/list" => Ok(json!({"resources": s.ids.iter().map(|id| {
+        "resources/list" => listed(json!({"resources": s.ids.iter().map(|id| {
             let d = &s.docs[id];
             json!({"uri": format!("t10://{COMPONENT}/{id}"), "name": id, "title": d.title, "description": d.summary, "mimeType": "text/markdown"})
         }).collect::<Vec<_>>()})),
         "resources/read" => {
-            let uri = params
-                .get("uri")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
+            let uri = params["uri"].as_str().unwrap_or_default();
             let doc = uri
                 .strip_prefix(&format!("t10://{COMPONENT}/"))
                 .and_then(|id| s.docs.get(id))
-                .ok_or((-32002, "unknown resource".to_owned()))?;
-            Ok(json!({"contents": [{"uri": uri, "mimeType": "text/markdown", "text": doc.body}]}))
+                .ok_or((-32602, "unknown resource".to_owned()))?;
+            listed(
+                json!({"contents": [{"uri": uri, "mimeType": "text/markdown", "text": doc.body}]}),
+            )
         }
-        "resources/templates/list" => Ok(json!({"resourceTemplates": []})),
+        "resources/templates/list" => listed(json!({"resourceTemplates": []})),
         _ => Err((-32601, "unknown method".to_owned())),
     }
 }

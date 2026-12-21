@@ -1,12 +1,12 @@
 //! The model adapter, over Chat Completions or Anthropic's Messages API, and the HTTP MCP client.
-use crate::messages_wire;
+use crate::{mcp_protocol, messages_wire};
 use agent_ti_config::{Api, McpAuth, McpServerConfig, ModelConfig};
 use agent_ti_core::*;
 use agent_ti_store::Work;
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::{LazyLock, Mutex},
     time::{Duration, Instant},
 };
@@ -607,13 +607,47 @@ struct McpClient<'a> {
     client: &'a reqwest::Client,
     server: &'a McpServerConfig,
     session: Option<reqwest::header::HeaderValue>,
+    /// The server speaks the current version, `2026-07-28`: no handshake, no session.
+    current: bool,
     timeout: Duration,
     grant_token: Option<&'a str>,
     /// The last request reached the server and it answered with success.
     answered: bool,
-    /// The last request named a session the server no longer has, so it wasn't run.
+    /// The last request named a session the server no longer has, or a version it no longer
+    /// speaks, so it wasn't run.
     stale: bool,
 }
+/// Why an exchange failed.
+struct CallError {
+    status: Option<reqwest::StatusCode>,
+    /// The JSON-RPC error's.
+    code: Option<i64>,
+    message: String,
+}
+impl CallError {
+    fn new(message: impl Into<String>) -> Self {
+        Self {
+            status: None,
+            code: None,
+            message: message.into(),
+        }
+    }
+    /// The server answered, and said no for a reason that isn't who is asking or how often.
+    fn refused(&self) -> bool {
+        match self.status {
+            Some(status) => {
+                status.is_client_error() && ![401, 403, 408, 429].contains(&status.as_u16())
+            }
+            None => self.code.is_some(),
+        }
+    }
+}
+/// Servers that speak only the current version, by URL, as their last connection found: the next
+/// one asks in that version first.
+static CURRENT_ONLY: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+/// The parameters each server's tools mark for headers, by URL and tool, as last listed.
+type Marks = HashMap<String, HashMap<String, Vec<mcp_protocol::Mark>>>;
+static MARKS: LazyLock<Mutex<Marks>> = LazyLock::new(Default::default);
 /// Open MCP sessions by server and credential, reused between tool calls as agent-pi keeps a
 /// client per grant: a call is then one request, not `initialize`, `initialized` and the call.
 /// A grant's renewed token opens a session of its own; idle ones are dropped.
@@ -623,12 +657,13 @@ const SESSION_IDLE: Duration = Duration::from_secs(300);
 struct KeptSession {
     /// `None` for a server that runs without sessions.
     id: Option<reqwest::header::HeaderValue>,
+    current: bool,
     used: Instant,
 }
 fn session_key(server: &McpServerConfig, grant_token: Option<&str>) -> String {
     format!("{}\0{}", server.url, grant_token.unwrap_or(""))
 }
-fn kept_session(key: &str) -> Option<Option<reqwest::header::HeaderValue>> {
+fn kept_session(key: &str) -> Option<(Option<reqwest::header::HeaderValue>, bool)> {
     let mut sessions = SESSIONS.lock().unwrap();
     let kept = sessions.get_mut(key)?;
     if kept.used.elapsed() > SESSION_IDLE {
@@ -636,7 +671,7 @@ fn kept_session(key: &str) -> Option<Option<reqwest::header::HeaderValue>> {
         return None;
     }
     kept.used = Instant::now();
-    Some(kept.id.clone())
+    Some((kept.id.clone(), kept.current))
 }
 /// Keeps the client's session after a call the server answered, and drops it after one that
 /// failed on the way, so the next call starts a new one.
@@ -660,6 +695,7 @@ fn settle_session(key: String, c: &McpClient<'_>) {
         key,
         KeptSession {
             id: c.session.clone(),
+            current: c.current,
             used: Instant::now(),
         },
     );
@@ -672,8 +708,28 @@ impl McpClient<'_> {
             .post(&self.server.url)
             .timeout(self.timeout)
             .header("accept", "application/json, text/event-stream")
-            .header("mcp-protocol-version", "2025-03-26")
             .json(body);
+        if self.current {
+            r = r.header("mcp-protocol-version", mcp_protocol::CURRENT);
+            let (method, params) = (body["method"].as_str().unwrap_or_default(), &body["params"]);
+            for (name, value) in mcp_protocol::request_headers(method, params) {
+                r = r.header(name, value);
+            }
+            if method == "tools/call" {
+                let marks = MARKS
+                    .lock()
+                    .unwrap()
+                    .get(&self.server.url)
+                    .and_then(|tools| tools.get(params["name"].as_str().unwrap_or_default()))
+                    .cloned()
+                    .unwrap_or_default();
+                for (name, value) in mcp_protocol::mark_headers(&marks, &params["arguments"]) {
+                    r = r.header(name, value);
+                }
+            }
+        } else {
+            r = r.header("mcp-protocol-version", "2025-03-26");
+        }
         for (name, value) in &self.server.headers {
             r = r.header(name, value);
         }
@@ -701,17 +757,22 @@ impl McpClient<'_> {
         r
     }
     /// One JSON-RPC exchange over Streamable HTTP; the response may be JSON or an SSE stream.
-    async fn call(&mut self, id: u64, method: &str, params: Value) -> Result<Value, String> {
+    async fn call(&mut self, id: u64, method: &str, params: Value) -> Result<Value, CallError> {
+        let params = if self.current {
+            mcp_protocol::with_client_meta(params)
+        } else {
+            params
+        };
         let response = self
             .request(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
             .send()
             .await
             .map_err(|e| {
-                if e.is_timeout() {
-                    "the tool server timed out".to_owned()
+                CallError::new(if e.is_timeout() {
+                    "the tool server timed out"
                 } else {
-                    "the tool server is unreachable".to_owned()
-                }
+                    "the tool server is unreachable"
+                })
             })?;
         let status = response.status();
         self.answered = status.is_success();
@@ -721,8 +782,20 @@ impl McpClient<'_> {
                 status,
                 reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::BAD_REQUEST
             );
-        if let Some(s) = response.headers().get("mcp-session-id") {
+        if !self.current
+            && let Some(s) = response.headers().get("mcp-session-id")
+        {
             self.session = Some(s.clone());
+        }
+        if status.is_client_error() {
+            let mut error = refusal(response).await;
+            self.stale |= mcp_protocol::version_refused(error.code, &error.message, self.current);
+            // Who may list is told by the status, whatever else the body says.
+            let who = matches!(status.as_u16(), 401 | 403);
+            if !self.current || error.code.is_none() || who {
+                error.message = format!("the tool server answered HTTP {status}");
+            }
+            return Err(error);
         }
         let sse = response
             .headers()
@@ -731,56 +804,205 @@ impl McpClient<'_> {
             .is_some_and(|v| v.starts_with("text/event-stream"));
         let bytes = bounded(response, 1024 * 1024)
             .await
-            .map_err(|_| format!("the tool server answered HTTP {status}"))?;
+            .map_err(|_| CallError::new(format!("the tool server answered HTTP {status}")))?;
         let text = String::from_utf8(bytes)
-            .map_err(|_| "the tool server's answer is not UTF-8".to_owned())?;
+            .map_err(|_| CallError::new("the tool server's answer is not UTF-8"))?;
         let message = if sse {
             text.lines()
                 .filter_map(|l| l.strip_prefix("data:").map(str::trim))
                 .filter_map(|l| serde_json::from_str::<Value>(l).ok())
                 .find(|v| v["id"] == json!(id))
-                .ok_or_else(|| "the tool server's stream has no answer".to_owned())?
+                .ok_or_else(|| CallError::new("the tool server's stream has no answer"))?
         } else {
             serde_json::from_str(&text)
-                .map_err(|_| "the tool server's answer is not JSON".to_owned())?
+                .map_err(|_| CallError::new("the tool server's answer is not JSON"))?
         };
         if let Some(error) = message.get("error") {
-            return Err(error["message"]
-                .as_str()
-                .unwrap_or("the tool server returned an error")
-                .to_owned());
+            let error = CallError {
+                status: None,
+                code: Some(error["code"].as_i64().unwrap_or_default()),
+                message: error["message"]
+                    .as_str()
+                    .unwrap_or("the tool server returned an error")
+                    .to_owned(),
+            };
+            self.stale |= mcp_protocol::version_refused(error.code, &error.message, self.current);
+            return Err(error);
         }
         message
             .get("result")
             .cloned()
-            .ok_or_else(|| "the tool server's answer has no result".to_owned())
+            .ok_or_else(|| CallError::new("the tool server's answer has no result"))
     }
+    /// Connects in the version the server speaks: `initialize` first, so a server of an older
+    /// version sees what it always saw, and `server/discover` when that's refused.
     async fn open<'a>(
         client: &'a reqwest::Client,
         server: &'a McpServerConfig,
         timeout: Duration,
         grant_token: Option<&'a str>,
-    ) -> Result<McpClient<'a>, String> {
+    ) -> Result<McpClient<'a>, CallError> {
         let mut c = McpClient {
             client,
             server,
             session: None,
+            current: false,
             timeout,
             grant_token,
             answered: false,
             stale: false,
         };
-        c.call(1, "initialize", json!({"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"agent-ti","version":env!("CARGO_PKG_VERSION")}}))
+        let known = CURRENT_ONLY.lock().unwrap().contains(&server.url);
+        if known {
+            match c.discover().await {
+                Err(e) if e.refused() => {
+                    CURRENT_ONLY.lock().unwrap().remove(&server.url);
+                }
+                other => return other.map(|()| c),
+            }
+        }
+        match c.initialize().await {
+            Err(e) if e.refused() && !known => {
+                // The refusal says more than what a server that has never heard of it answers.
+                c.discover().await.map_err(|_| e)?;
+                CURRENT_ONLY.lock().unwrap().insert(server.url.clone());
+                Ok(c)
+            }
+            other => other.map(|()| c),
+        }
+    }
+    async fn initialize(&mut self) -> Result<(), CallError> {
+        self.current = false;
+        let result = self.call(1, "initialize", json!({"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"agent-ti","version":env!("CARGO_PKG_VERSION")}}))
             .await?;
-        let response = c
+        if result["protocolVersion"] == mcp_protocol::CURRENT {
+            // It has no handshake, so a server that answers one in it means the other way.
+            return Err(CallError {
+                status: None,
+                code: Some(mcp_protocol::UNSUPPORTED_VERSION),
+                message: "the tool server answered initialize in a version without it".into(),
+            });
+        }
+        let response = self
             .request(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
             .send()
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| CallError::new(e.to_string()))?;
         if !response.status().is_success() {
-            return Err(format!("initialized: HTTP {}", response.status()));
+            return Err(CallError::new(format!(
+                "initialized: HTTP {}",
+                response.status()
+            )));
         }
-        Ok(c)
+        Ok(())
+    }
+    async fn discover(&mut self) -> Result<(), CallError> {
+        self.current = true;
+        self.session = None;
+        let result = self.call(1, "server/discover", json!({})).await?;
+        let speaks = result["supportedVersions"]
+            .as_array()
+            .is_some_and(|all| all.iter().any(|v| v == mcp_protocol::CURRENT));
+        if speaks {
+            Ok(())
+        } else {
+            Err(CallError {
+                status: None,
+                code: Some(mcp_protocol::UNSUPPORTED_VERSION),
+                message: "the tool server speaks no version of MCP this client does".into(),
+            })
+        }
+    }
+    /// Every tool, and what they mark for headers, kept for the calls. A tool whose marks break
+    /// the specification's rules is left out: a server of the current version would refuse it.
+    async fn list(&mut self) -> Result<Vec<McpTool>, CallError> {
+        let mut tools = Vec::new();
+        let mut marked = HashMap::new();
+        let mut cursor: Option<String> = None;
+        for page in 0..20 {
+            let params = cursor.as_ref().map_or(json!({}), |c| json!({"cursor":c}));
+            let result = self.call(2 + page, "tools/list", params).await?;
+            for t in result["tools"].as_array().into_iter().flatten() {
+                let Some(name) = t["name"].as_str() else {
+                    continue;
+                };
+                if self.current {
+                    match mcp_protocol::marks(&t["inputSchema"]) {
+                        Ok(marks) if marks.is_empty() => {}
+                        Ok(marks) => {
+                            marked.insert(name.to_owned(), marks);
+                        }
+                        Err(reason) => {
+                            tracing::warn!(server = %self.server.name, tool = name, %reason, "tool left out");
+                            continue;
+                        }
+                    }
+                }
+                let description = t["description"]
+                    .as_str()
+                    .or(t["title"].as_str())
+                    .unwrap_or(name)
+                    .trim();
+                tools.push(McpTool {
+                    name: name.into(),
+                    description: description.into(),
+                    input_schema: if t["inputSchema"].is_object() {
+                        t["inputSchema"].clone()
+                    } else {
+                        json!({"type":"object"})
+                    },
+                    owner: t["_meta"]["t10/module"]
+                        .as_str()
+                        .filter(|o| !o.is_empty())
+                        .map(str::to_owned),
+                });
+            }
+            cursor = result["nextCursor"].as_str().map(str::to_owned);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        let mut all = MARKS.lock().unwrap();
+        if marked.is_empty() {
+            all.remove(&self.server.url);
+        } else {
+            all.insert(self.server.url.clone(), marked);
+        }
+        Ok(tools)
+    }
+    async fn call_tool(&mut self, params: Value) -> Result<Value, CallError> {
+        let result = self.call(2, "tools/call", params.clone()).await;
+        let mismatch = |e: &CallError| e.code == Some(mcp_protocol::HEADER_MISMATCH);
+        if !self.current || !result.as_ref().is_err_and(mismatch) {
+            return result;
+        }
+        // The tool marks other parameters than this process knows of, and didn't run. A tenant's
+        // connector is never listed here first.
+        self.list().await?;
+        self.call(2, "tools/call", params).await
+    }
+}
+/// What a 4xx answer's body says.
+async fn refusal(response: reqwest::Response) -> CallError {
+    const MOST: usize = 64 * 1024;
+    let status = response.status();
+    let mut body = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(Ok(part)) = stream.next().await {
+        body.extend_from_slice(&part);
+        if body.len() > MOST {
+            body.truncate(MOST);
+            break;
+        }
+    }
+    let error = serde_json::from_slice::<Value>(&body).unwrap_or_default()["error"].take();
+    CallError {
+        status: Some(status),
+        code: error["code"].as_i64(),
+        message: error["message"].as_str().map_or_else(
+            || String::from_utf8_lossy(&body).into_owned(),
+            str::to_owned,
+        ),
     }
 }
 pub async fn mcp_list(
@@ -788,41 +1010,14 @@ pub async fn mcp_list(
     server: &McpServerConfig,
     grant_token: Option<&str>,
 ) -> Result<Vec<McpTool>, String> {
-    let mut c = McpClient::open(client, server, Duration::from_secs(10), grant_token).await?;
-    let mut tools = Vec::new();
-    let mut cursor: Option<String> = None;
-    for page in 0..20 {
-        let params = cursor.as_ref().map_or(json!({}), |c| json!({"cursor":c}));
-        let result = c.call(2 + page, "tools/list", params).await?;
-        for t in result["tools"].as_array().into_iter().flatten() {
-            let Some(name) = t["name"].as_str() else {
-                continue;
-            };
-            let description = t["description"]
-                .as_str()
-                .or(t["title"].as_str())
-                .unwrap_or(name)
-                .trim();
-            tools.push(McpTool {
-                name: name.into(),
-                description: description.into(),
-                input_schema: if t["inputSchema"].is_object() {
-                    t["inputSchema"].clone()
-                } else {
-                    json!({"type":"object"})
-                },
-                owner: t["_meta"]["t10/module"]
-                    .as_str()
-                    .filter(|o| !o.is_empty())
-                    .map(str::to_owned),
-            });
-        }
-        cursor = result["nextCursor"].as_str().map(str::to_owned);
-        if cursor.is_none() {
-            break;
-        }
+    async {
+        McpClient::open(client, server, Duration::from_secs(10), grant_token)
+            .await?
+            .list()
+            .await
     }
-    Ok(tools)
+    .await
+    .map_err(|e: CallError| e.message)
 }
 /// Calls a tool. A failure of the call (an MCP error, `isError`, a timeout, an unreachable server)
 /// is a result with `is_error` for the model, not an error of the run.
@@ -841,33 +1036,38 @@ pub async fn mcp_call(
     }
     let key = session_key(server, grant_token);
     let result = async {
-        if let Some(session) = kept_session(&key) {
+        if let Some((session, current)) = kept_session(&key) {
             let mut c = McpClient {
                 client,
                 server,
                 session,
+                current,
                 timeout,
                 grant_token,
                 answered: false,
                 stale: false,
             };
-            let result = c.call(2, "tools/call", params.clone()).await;
-            // A session the server has ended didn't run the call, so it goes again on a new one.
+            let result = c.call_tool(params.clone()).await;
+            // A session the server has ended didn't run the call, nor did a version it no longer
+            // speaks, so it goes again on a new connection.
             if !c.stale {
                 settle_session(key, &c);
-                return result;
+                return result.map(|r| (r, c.current));
             }
             SESSIONS.lock().unwrap().remove(&key);
         }
         let mut c = McpClient::open(client, server, timeout, grant_token).await?;
-        let result = c.call(2, "tools/call", params).await;
+        let result = c.call_tool(params).await;
         settle_session(key, &c);
-        result
+        result.map(|r| (r, c.current))
     }
     .await;
     match result {
-        Err(message) => ToolOutcome::error(message),
-        Ok(result) => outcome_of(&result),
+        Err(e) => ToolOutcome::error(e.message),
+        Ok((result, current)) => match mcp_protocol::not_final(&result).filter(|_| current) {
+            Some(message) => ToolOutcome::error(message),
+            None => outcome_of(&result),
+        },
     }
 }
 
