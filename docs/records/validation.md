@@ -512,6 +512,7 @@ The runs before it found:
 | --- | --- |
 | An answer from a hook or plugin, with no model, ended in `message.end` and never sent `run.finished`. Workbench and t10-automations wait for that event | Fixed in the store, for an idle session and a queued message. `tests/tenant_hooks.rs` checks it for an idle one, and the script now fails when a turn doesn't end |
 | The fixture's `/hooks/mcp` asked for sign-in | Fixed in t10-agent-control, with a test over HTTP |
-| Twice, the model said a tool with a random name (`fxbaqgz_echo`) didn't exist, so the hook had nothing to check | The script's tools have readable names now. No change to agent-ti |
+| Now and then the model said it had no such tool and called nothing, so there was nothing to check (the events and the gateway's audit show no call) | The script tries again when a turn called nothing at all. No change to agent-ti |
+| A new teammate's run logged `memory.unavailable`: its tool list starts empty, and the catalog's `teammate_keep_tools` didn't have `memory:memory_context`, so the gateway refused it | Fixed in t10-agents' catalog and t10-deploy's `modules/ti.yaml`. Older than this change |
 
 Decisions took 3 to 11 ms with the server in the same cluster, and a server that didn't answer was given up on after its 1 second limit. A tenant's own server over the internet will be slower.

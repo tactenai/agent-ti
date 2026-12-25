@@ -66,6 +66,17 @@ async function turn(tok, id, input) {
     hooks: events.filter(e => e.recordType === 'hook.decision').map(e => e.data),
   };
 }
+// A turn that should call the tool, in a new session each try. A small model now and then says it has no such tool and
+// calls nothing; only that is tried again, so a call that ran without its check still fails.
+async function calling(tok, params, input) {
+  let t;
+  for (let i = 0; i < 3; i++) {
+    t = await turn(tok, await session(tok, params), input);
+    if (t.tools.length || t.hooks.length) break;
+    console.log('     the model called nothing, trying again');
+  }
+  return t;
+}
 let failures = 0;
 const check = (good, what, detail = '') => { console.log((good ? 'ok   ' : 'FAIL ') + what + (good || !detail ? '' : '\n     ' + String(detail).slice(0, 900))); if (!good) failures++; };
 
@@ -108,18 +119,17 @@ try {
 
   // 2. Before a tool call.
   await bind([tool()]);
-  let t = await turn(member, await session(member), say('hello'));
+  let t = await calling(member, {}, say('hello'));
   check(t.tools.includes(fx + '_echo') && t.all.includes(`hello ${tag}`) && t.hooks.length === 0, 'an allowed call goes on, with no record', t.all);
-  t = await turn(member, await session(member), say('please-block'));
+  t = await calling(member, {}, say('please-block'));
   check(t.hooks.some(h => h.decision === 'block' && h.binding === 'calls') && t.all.includes(BLOCKED), 'a blocked call: recorded, and the model reads the reason', JSON.stringify(t.hooks) + t.answer);
-  t = await turn(member, await session(member), say('please-change'));
+  t = await calling(member, {}, say('please-change'));
   check(t.hooks.some(h => h.decision === 'change') && t.all.includes(CHANGED), 'a changed call runs with the changed argument', JSON.stringify(t.hooks) + t.answer);
-  t = await turn(member, await session(member), say('please-wait'));
+  t = await calling(member, {}, say('please-wait'));
   check(t.hooks.some(h => h.decision === 'failure' && h.on_failure === 'block'), 'no answer in time, set to stop: the call is stopped', JSON.stringify(t.hooks) + t.answer);
   t = await turn(member, await session(member), `Do you have a tool called ${rules}_check_call? Call it now if you do.`);
   check(!t.tools.some(n => n.includes('check_call')), "the model isn't offered the check itself", t.tools.join());
-  const voice = await session(member, { profile: 'voice' });
-  t = await turn(member, voice, say('please-block'));
+  t = await calling(member, { profile: 'voice' }, say('please-block'));
   check(t.hooks.some(h => h.decision === 'block'), 'the check runs in a voice session too', JSON.stringify(t.hooks) + t.tools.join() + t.answer);
 
   // 3. Failing the other way, and before a message.
@@ -139,15 +149,15 @@ try {
   check(t.status === 200, "a message check that isn't on for calls leaves a voice session alone", t.status + t.error);
   // The message check is taken out here: its text would hold the word that makes the server wait.
   await bind([tool({ onFailure: 'allow' })]);
-  t = await turn(member, await session(member), say('please-wait'));
+  t = await calling(member, {}, say('please-wait'));
   check(t.hooks.some(h => h.decision === 'failure' && h.on_failure === 'allow') && t.all.includes(`please-wait ${tag}`), 'no answer in time, set to go on: the call runs', JSON.stringify(t.hooks) + t.answer);
 
   // 4. A draft's checks run in its author's test chat, and for nobody else.
   const live = ok(await call(CTL, admin, 'GET', CONFIG), 'config').config;
   ok(await call(CTL, admin, 'PUT', CONFIG + '/draft', { content: { ...before.content, hooks: [tool({ id: 'draft', tool: 'check_block' })] }, base_version: live.version }), 'draft');
-  t = await turn(admin, await session(admin, { metadata: { configDraft: true } }), say('hello'));
+  t = await calling(admin, { metadata: { configDraft: true } }, say('hello'));
   check(t.hooks.some(h => h.binding === 'draft' && h.decision === 'block'), "a draft's check runs in the test chat", JSON.stringify(t.hooks) + t.answer);
-  t = await turn(member, await session(member), say('hello'));
+  t = await calling(member, {}, say('hello'));
   check(!t.hooks.some(h => h.binding === 'draft'), "and not in anyone else's conversation", JSON.stringify(t.hooks));
   ok(await call(CTL, admin, 'DELETE', CONFIG + '/draft'), 'discard the draft');
 
@@ -173,7 +183,7 @@ try {
   await bind([tool()]);
   ok(await call(CTL, admin, 'POST', server.at + '/disable', { version: await server.version() }), 'disable');
   await sleep(12000);
-  t = await turn(member, await session(member), say('hello'));
+  t = await calling(member, {}, say('hello'));
   check(t.hooks.some(h => h.decision === 'failure' && h.on_failure === 'block') && !t.all.includes(BLOCKED), 'with the server off, a check set to stop stops the call', JSON.stringify(t.hooks) + t.answer);
 } finally {
   for (const f of cleanup) await f().catch(e => { failures++; console.log('cleanup:', e.message); });
