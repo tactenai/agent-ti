@@ -224,6 +224,8 @@ struct Journal {
     config: Option<Arc<crate::tenant_config::TenantConfig>>,
     /// The person turned memory off for this session, so no memory tool runs.
     memory_off: bool,
+    /// A simulated run, which a tenant's checks are told.
+    test: bool,
 }
 /// The current model message: its ID, and the text streamed of it so far.
 #[derive(Default)]
@@ -455,10 +457,85 @@ impl Journal {
             .get(tool.server)
             .map_or("agent", |server| server.name.as_str())
     }
+    /// The plugins' `before_tool_call`, in order: why the call is refused, if it is.
+    async fn platform_checks(&self, call: &mut ToolCall) -> Option<String> {
+        for plugin in &self.agent.plugins {
+            let ctx = Memo {
+                journal: self,
+                plugin: plugin.name(),
+            };
+            let decision = crate::plugins::within(
+                self.hook_limit(),
+                "before_tool_call",
+                plugin.before_tool_call(call, &ctx),
+            )
+            .await
+            // A security hook that can't answer refuses.
+            .unwrap_or_else(|e| {
+                tracing::error!(agent = %self.agent.name, plugin = plugin.name(), error = %e, "before_tool_call failed; refusing the call");
+                Some(agent_ti_plugin_sdk::ToolCallDecision::Block(format!(
+                    "{} refused this call: its check failed.",
+                    plugin.name()
+                )))
+            });
+            match decision {
+                Some(agent_ti_plugin_sdk::ToolCallDecision::Block(reason)) => return Some(reason),
+                Some(agent_ti_plugin_sdk::ToolCallDecision::Arguments(new)) => {
+                    call.arguments = new;
+                }
+                None => {}
+            }
+        }
+        None
+    }
+    /// The tenant's own checks on a call to a tool someone owns (`crate::tenant_hooks`): why it's
+    /// refused, if it is. The harness's own tools have no owner, and no tenant's check.
+    async fn tenant_checks(
+        &self,
+        step: &str,
+        tool: &ToolEntry,
+        call: &mut ToolCall,
+    ) -> Option<String> {
+        let owner = tool.owner.as_deref()?;
+        let config = crate::tenant_hooks::config_of(&self.agent, &self.config)?;
+        if config.hooks == crate::tenant_hooks::Bindings::Unknown {
+            return Some(crate::tenant_hooks::UNKNOWN.into());
+        }
+        let hooks = crate::tenant_hooks::Hooks {
+            host: &self.host,
+            agent: &self.agent,
+            config,
+            scope: &self.work.scope,
+            session_id: &self.work.session_id,
+            turn_id: &self.work.turn_id,
+            traceparent: self.work.traceparent.as_deref(),
+            test: self.test,
+        };
+        let name = format!("{owner}:{}", tool.mcp_name);
+        match hooks.tool_call(step, &name, &call.arguments).await {
+            crate::tenant_hooks::ToolVerdict::Stop(reason) => Some(reason),
+            crate::tenant_hooks::ToolVerdict::Go(None) => None,
+            // What a tenant changed can't undo a platform rule, so the platform looks again.
+            crate::tenant_hooks::ToolVerdict::Go(Some(new)) => {
+                call.arguments = new;
+                self.platform_checks(call).await
+            }
+        }
+    }
     /// Runs a tool of the catalog: a plugin's, a tenant connector's or an MCP server's.
-    async fn call_entry(&self, tool: &ToolEntry, arguments: Value) -> ToolOutcome {
+    async fn call_entry(&self, step: &str, tool: &ToolEntry, arguments: Value) -> ToolOutcome {
         if let Some(ref handler) = tool.handler {
-            return (handler)(arguments).await;
+            let w = &self.work;
+            let call = json!([w.session_id, w.turn_id, step]);
+            let ctx = agent_ti_plugin_sdk::ToolContext {
+                agent: self.agent.name.clone(),
+                tenant_id: w.scope.tenant_id.clone(),
+                user_id: w.scope.user_id.clone(),
+                session_id: w.session_id.clone(),
+                turn_id: w.turn_id.clone(),
+                call_id: agent_ti_store::digest(&call),
+            };
+            return (handler)(ctx, arguments).await;
         }
         if let Some(ref conn) = tool.connector {
             if conn.tenant_id != self.work.scope.tenant_id {
@@ -474,22 +551,7 @@ impl Journal {
                 Ok(token) => token,
                 Err(outcome) => return outcome,
             };
-            let srv = agent_ti_config::McpServerConfig {
-                name: conn.connector_name.clone(),
-                url: format!(
-                    "{}/mcp/connector/{}",
-                    tc.gateway_url().trim_end_matches('/'),
-                    conn.connector_id
-                ),
-                auth: agent_ti_config::McpAuth::Grant { token_header: None },
-                headers: std::collections::BTreeMap::new(),
-                include: vec![],
-                exclude: vec![],
-                prefix: String::new(),
-                max_description_chars: 1000,
-                call_timeout_ms: 30_000,
-                agent_context: false,
-            };
+            let srv = tc.server(&conn.connector_name, &conn.connector_id, 30_000);
             return adapters::CALL_HEADERS
                 .scope(
                     self.call_headers(),
@@ -818,7 +880,7 @@ impl ToolPort for Journal {
                 Prepared::Interrupted => ToolOutcome::error(
                     "interrupted: this call was cut off by a restart and was not repeated. It may or may not have taken effect; check before trying again.",
                 ),
-                Prepared::Run => {
+                Prepared::Run => 'run: {
                     self.host.scheduler.set_running_tools(
                         &self.agent.name,
                         &self.work.scope.tenant_id,
@@ -853,45 +915,8 @@ impl ToolPort for Journal {
                         return Ok(outcome);
                     }
                     let mut call = call;
-                    for plugin in &self.agent.plugins {
-                        let ctx = Memo {
-                            journal: self,
-                            plugin: plugin.name(),
-                        };
-                        let decision = crate::plugins::within(
-                            self.hook_limit(),
-                            "before_tool_call",
-                            plugin.before_tool_call(&call, &ctx),
-                        )
-                        .await
-                        // A security hook that can't answer refuses.
-                        .unwrap_or_else(|e| {
-                            tracing::error!(agent = %self.agent.name, plugin = plugin.name(), error = %e, "before_tool_call failed; refusing the call");
-                            Some(agent_ti_plugin_sdk::ToolCallDecision::Block(format!(
-                                "{} refused this call: its check failed.",
-                                plugin.name()
-                            )))
-                        });
-                        match decision {
-                            Some(agent_ti_plugin_sdk::ToolCallDecision::Block(reason)) => {
-                                let outcome = ToolOutcome::error(reason);
-                                self.agent
-                                    .store
-                                    .record(
-                                        &self.work,
-                                        &id,
-                                        serde_json::to_value(&outcome).unwrap(),
-                                        finished(&outcome),
-                                    )
-                                    .await
-                                    .map_err(error)?;
-                                return Ok(outcome);
-                            }
-                            Some(agent_ti_plugin_sdk::ToolCallDecision::Arguments(new_args)) => {
-                                call.arguments = new_args;
-                            }
-                            None => {}
-                        }
+                    if let Some(reason) = self.platform_checks(&mut call).await {
+                        break 'run ToolOutcome::error(reason);
                     }
                     let Some(tool) = tool else {
                         let outcome = ToolOutcome::error(format!(
@@ -910,6 +935,9 @@ impl ToolPort for Journal {
                             .map_err(error)?;
                         return Ok(outcome);
                     };
+                    if let Some(reason) = self.tenant_checks(&id, &tool, &mut call).await {
+                        break 'run ToolOutcome::error(reason);
+                    }
                     if !tool.validator.is_valid(&call.arguments) {
                         let problems: Vec<String> = tool
                             .validator
@@ -952,7 +980,7 @@ impl ToolPort for Journal {
                         )
                         .await
                     } else {
-                        self.call_entry(&tool, call.arguments.clone()).await
+                        self.call_entry(&id, &tool, call.arguments.clone()).await
                     };
                     self.host.metrics.observe(
                         "agent_ti_tool_seconds",
@@ -1309,6 +1337,7 @@ async fn run(
             .clone(),
         config,
         memory_off: crate::memory::off(&stored.session.metadata),
+        test: crate::simulate::is_simulated(&stored.session.metadata),
     };
     execute_with_hooks(
         &spec,

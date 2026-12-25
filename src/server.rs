@@ -626,6 +626,64 @@ async fn turn_lookup(
     };
     Ok((session_state, turn_skills, turn_config))
 }
+/// The plugins' `before_prompt`, in order: a reply without the model, or the input as they left it.
+#[allow(clippy::result_large_err)] // the error is the finished HTTP response
+async fn platform_prompt(
+    host: &Host,
+    agent: &Agent,
+    s: &UserScope,
+    session_id: &str,
+    text: &mut String,
+    note: &mut Option<String>,
+    tools: &mut Vec<String>,
+) -> Result<Option<Reply>, Response> {
+    for plugin in &agent.plugins {
+        let turn = Turn {
+            text,
+            note: note.as_deref(),
+            agent: &agent.name,
+            session_id,
+            tenant_id: &s.tenant_id,
+            user_id: &s.user_id,
+        };
+        let limit = Duration::from_millis(host.config.limits.hook_timeout_ms);
+        let decision = crate::plugins::within(limit, "before_prompt", plugin.before_prompt(&turn)).await.map_err(|e| {
+            tracing::error!(agent = %agent.name, plugin = plugin.name(), error = %e, "before_prompt failed");
+            fail(StatusCode::INTERNAL_SERVER_ERROR, "a plugin failed")
+        })?;
+        match decision {
+            None => {}
+            Some(PromptDecision::Input(rewrite)) => *text = rewrite,
+            Some(PromptDecision::Rewrite {
+                text: rewrite,
+                note: rewritten,
+            }) => {
+                *text = rewrite;
+                if rewritten.is_some() {
+                    *note = rewritten;
+                }
+            }
+            Some(PromptDecision::InputAndTools {
+                text: rewrite,
+                activate_tools,
+            }) => {
+                *text = rewrite;
+                tools.extend(activate_tools);
+            }
+            Some(PromptDecision::Reject(reason)) => {
+                tracing::info!(agent = %agent.name, plugin = plugin.name(), session_id, %reason, "prompt rejected");
+                return Err(fail(StatusCode::UNPROCESSABLE_ENTITY, &reason));
+            }
+            Some(PromptDecision::Reply(answer)) => {
+                return Ok(Some(Reply {
+                    text: answer,
+                    source: plugin.name().into(),
+                }));
+            }
+        }
+    }
+    Ok(None)
+}
 /// `session.prompt`: hooks run before admission, so a rejection is a 422 and a plugin's reply never
 /// queues for the model. A retried `requestId` returns what it became without running hooks again.
 #[allow(clippy::result_large_err, clippy::too_many_arguments)] // the error is the finished HTTP response
@@ -747,55 +805,80 @@ async fn prompt(
         .map(str::to_owned)
         .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
     let mut text = input;
-    let mut reply = None;
     let mut plugin_tools = Vec::new();
-    for plugin in &agent.plugins {
-        let turn = Turn {
-            text: &text,
-            note: note.as_deref(),
-            agent: &agent.name,
+    let mut reply = platform_prompt(
+        host,
+        agent,
+        &s,
+        session_id,
+        &mut text,
+        &mut note,
+        &mut plugin_tools,
+    )
+    .await?;
+    let (session_state, turn_skills, turn_config) = looked_up.map_err(storage)?;
+    // The tenant's own checks, on what the platform's left.
+    let session = &session_state.session;
+    let hooks = crate::tenant_hooks::config_of(agent, &turn_config).map(|config| {
+        crate::tenant_hooks::Hooks {
+            host,
+            agent,
+            config,
+            scope: &s,
             session_id,
-            tenant_id: &s.tenant_id,
-            user_id: &s.user_id,
-        };
-        let limit = Duration::from_millis(host.config.limits.hook_timeout_ms);
-        let decision = crate::plugins::within(limit, "before_prompt", plugin.before_prompt(&turn)).await.map_err(|e| {
-            tracing::error!(agent = %agent.name, plugin = plugin.name(), error = %e, "before_prompt failed");
-            fail(StatusCode::INTERNAL_SERVER_ERROR, "a plugin failed")
-        })?;
-        match decision {
-            None => {}
-            Some(PromptDecision::Input(rewrite)) => text = rewrite,
-            Some(PromptDecision::Rewrite {
-                text: rewrite,
-                note: rewritten,
-            }) => {
-                text = rewrite;
-                if rewritten.is_some() {
-                    note = rewritten;
-                }
-            }
-            Some(PromptDecision::InputAndTools {
-                text: rewrite,
-                activate_tools,
-            }) => {
-                text = rewrite;
-                plugin_tools.extend(activate_tools);
-            }
-            Some(PromptDecision::Reject(reason)) => {
-                tracing::info!(agent = %agent.name, plugin = plugin.name(), session_id, %reason, "prompt rejected");
+            turn_id: &turn_id,
+            traceparent,
+            test: crate::simulate::is_simulated(&session.metadata),
+        }
+    });
+    let mut hook_records = Vec::new();
+    if reply.is_none()
+        && let Some(hooks) = &hooks
+    {
+        let verdict = hooks
+            .prompt(crate::tenant_hooks::Message {
+                request_id: key,
+                text: &text,
+                images: images.len(),
+                files: files.len(),
+                in_call: agent
+                    .config
+                    .profiles
+                    .get(&session.profile)
+                    .is_some_and(|p| p.speech),
+            })
+            .await;
+        match verdict.refused {
+            Some(crate::tenant_hooks::Refused::Rejected(reason)) => {
                 return Err(fail(StatusCode::UNPROCESSABLE_ENTITY, &reason));
             }
-            Some(PromptDecision::Reply(answer)) => {
-                reply = Some(Reply {
-                    text: answer,
-                    source: plugin.name().into(),
-                });
-                break;
+            Some(crate::tenant_hooks::Refused::NoAnswer) => {
+                return Err(fail(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "your organization's check didn't answer; try again",
+                ));
             }
+            None => {}
+        }
+        hook_records = verdict.records;
+        if let Some(rewritten) = verdict.rewritten {
+            text = rewritten;
+            // What a tenant changed can't undo a platform rule, so the platform looks again.
+            reply = platform_prompt(
+                host,
+                agent,
+                &s,
+                session_id,
+                &mut text,
+                &mut note,
+                &mut plugin_tools,
+            )
+            .await?;
+        }
+        if reply.is_none() {
+            reply = verdict.reply.map(|(text, source)| Reply { text, source });
         }
     }
-    let (session_state, turn_skills, turn_config) = looked_up.map_err(storage)?;
     if !images.is_empty() && !reads_images(agent, &session_state.session.profile) {
         return Err(fail(
             StatusCode::BAD_REQUEST,
@@ -907,7 +990,7 @@ async fn prompt(
             Some(note) => with_note(&text, note),
             None => text,
         },
-        turn_id,
+        turn_id: turn_id.clone(),
         traceparent,
         reply,
         when_busy,
@@ -915,6 +998,11 @@ async fn prompt(
         files,
     };
     let admission = agent.store.admit(submit).await.map_err(storage)?;
+    if let Some(hooks) = hooks.filter(|_| !admission.duplicate) {
+        for record in hook_records {
+            hooks.keep(record).await;
+        }
+    }
     if let (Some(r), true, false) = (&admission.reply, admission.placed, admission.duplicate) {
         let profile = agent
             .store
@@ -2131,6 +2219,9 @@ async fn manifest(host: Arc<Host>, name: Option<String>, headers: HeaderMap) -> 
     if agent.tenant_config.is_some() {
         capabilities.push("tenant_config");
     }
+    if crate::tenant_hooks::enabled(&agent) {
+        capabilities.push("tenant_hooks");
+    }
     let models: Vec<&String> = agent.config.models.keys().collect();
     let mut manifest = json!({
         "contract":0,"harness":"ti","harness_version":env!("CARGO_PKG_VERSION"),"pool":agent.name,"agent":agent.name,
@@ -2185,12 +2276,19 @@ pub fn router(host: Arc<Host>) -> Router {
 /// Loads every agent and serves them until SIGTERM. Running steps get a deadline to finish; the
 /// rest resume on the next start.
 pub async fn start(config: HostConfig) -> Result<(), Box<dyn Error>> {
+    start_with(config, crate::plugins::PluginCatalog::builtin()).await
+}
+/// `start`, with the plugins of a product's own binary beside the built-in ones.
+pub async fn start_with(
+    config: HostConfig,
+    plugins: crate::plugins::PluginCatalog,
+) -> Result<(), Box<dyn Error>> {
     // No overall timeout: model requests and tool calls each carry their own.
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(5))
         .build()?;
-    let loaded = agents::load_all(&config, &client).await?;
+    let loaded = agents::load_all(&config, &client, &plugins).await?;
     let default_agent = config
         .default_agent
         .clone()

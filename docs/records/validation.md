@@ -501,3 +501,17 @@ From the review of agent-ti against agent-pi, two stability gaps closed:
 `cargo test --workspace` 122 passed.
 
 On namespace `t10`, preview images `t10/agent-ti:retry-preview` and `t10/agents:retry-preview`: with `ai-gateway-llm` scaled to 0, a turn sent `retry` events at 0, 2 and 6 s and answered at 16.6 s once it was back. Ti with `alwaysOnTools` cut from `["*"]` to collab's five core tools spent 33,336 input tokens on a seven-turn session, against 54,383 with every tool, and called the same tools. With `work_list` alone always on, preloading missed `work_create` and the model said it couldn't create tasks instead of searching, so the core set stays on.
+
+## 2026-12-25: tenant hooks on the local cluster
+
+`node scripts/tenant-hooks-cluster.mjs` against uncommitted preview images of agent-ti, ai-gateway, t10-agent-control, t10-agents, t10-console and workbench on Docker Desktop, with the real model, two agent-ti replicas on Postgres and the cluster's `mcp-fixture` as the tenant's server. The last run passed all 19 checks in 3 min 20 s: a call allowed, blocked, changed and unanswered with both failure choices; a voice session; a message allowed, refused, answered and unanswered; a draft's check in its author's chat only; a teammate's own check; a publish that would break a check refused; and the connector turned off.
+
+The runs before it found:
+
+| Found | Outcome |
+| --- | --- |
+| An answer from a hook or plugin, with no model, ended in `message.end` and never sent `run.finished`. Workbench and t10-automations wait for that event | Fixed in the store, for an idle session and a queued message. `tests/tenant_hooks.rs` checks it for an idle one, and the script now fails when a turn doesn't end |
+| The fixture's `/hooks/mcp` asked for sign-in | Fixed in t10-agent-control, with a test over HTTP |
+| Twice, the model said a tool with a random name (`fxbaqgz_echo`) didn't exist, so the hook had nothing to check | The script's tools have readable names now. No change to agent-ti |
+
+Decisions took 3 to 11 ms with the server in the same cluster, and a server that didn't answer was given up on after its 1 second limit. A tenant's own server over the internet will be slower.

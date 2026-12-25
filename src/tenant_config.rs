@@ -39,6 +39,8 @@ pub struct TenantConfig {
     /// Who the agent is, for a teammate's account only: control sends it with the teammate's
     /// configuration, and the agent's `namedFile` instruction is rendered with it.
     pub identity: Option<Identity>,
+    /// The tenant's own checks on its runs (`docs/tenant-hooks.md`).
+    pub hooks: crate::tenant_hooks::Bindings,
 }
 
 /// A tenant's tool list is a list of what's off (`deny`, the default) or of what's on
@@ -140,6 +142,7 @@ impl TenantConfig {
                 Default::default()
             }),
             identity: None,
+            hooks: crate::tenant_hooks::Bindings::from_content(content),
         }
     }
 
@@ -343,7 +346,11 @@ impl TenantConfigs {
                     return entry.config.clone();
                 }
                 self.copies.failed(tenant, &e, None, "the agent as shipped");
-                self.shipped()
+                // The gateway enforces tool lists without this copy, and nothing else runs hooks.
+                Arc::new(TenantConfig {
+                    hooks: crate::tenant_hooks::Bindings::Unknown,
+                    ..TenantConfig::shipped(&self.keep)
+                })
             }
         }
     }

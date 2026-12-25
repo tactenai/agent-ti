@@ -48,7 +48,13 @@ async fn run(
         (Some("docs"), _) if args.len() == 2 => agent_ti::docs::serve_only(&args[1]).await?,
         (Some("check"), Some(host)) => {
             let client = reqwest::Client::new();
-            for agent in agent_ti::agents::load_all(&host, &client).await? {
+            for agent in agent_ti::agents::load_all(
+                &host,
+                &client,
+                &agent_ti::plugins::PluginCatalog::builtin(),
+            )
+            .await?
+            {
                 println!(
                     "{} version={} profiles={:?} plugins={:?}",
                     agent.name,

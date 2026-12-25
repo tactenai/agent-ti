@@ -39,7 +39,21 @@ pub struct PluginSection {
     pub tag: bool,
 }
 
-pub type ToolHandler = Arc<dyn Fn(Value) -> BoxFuture<'static, ToolOutcome> + Send + Sync>;
+/// Who is calling a plugin's tool: from the verified run, never from the model's arguments.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolContext {
+    pub agent: String,
+    pub tenant_id: String,
+    /// A person's ID, or an agent teammate's account.
+    pub user_id: String,
+    pub session_id: String,
+    pub turn_id: String,
+    /// The same when this call is repeated, for a handler's own idempotency.
+    pub call_id: String,
+}
+
+pub type ToolHandler =
+    Arc<dyn Fn(ToolContext, Value) -> BoxFuture<'static, ToolOutcome> + Send + Sync>;
 
 #[derive(Clone)]
 pub struct PluginTool {

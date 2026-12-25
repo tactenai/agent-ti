@@ -524,7 +524,7 @@ async fn tool_value(req: &Request<'_>, var: &VariableConfig) -> Result<Option<Va
     }
     let (server, mcp_name) = req
         .agent
-        .grant_tool(&var.tool, &s.tenant_id)
+        .grant_tool(&var.tool, &s.tenant_id, req.tenant_config)
         .ok_or("no such tool on a server that takes the caller's grant")?;
     let broker = req.agent.grants.as_ref().ok_or("no grants configured")?;
     let token = broker

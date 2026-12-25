@@ -18,7 +18,7 @@ test:
 	cargo test --locked
 
 # The store's tests run twice: on SQLite, then on Postgres (TEST_STORE=postgres).
-STORE_TESTS = --test leases --test copy --test sessions --test steering --test operations --test plugins --test tools --test grants --test mcp --test archive_outbox
+STORE_TESTS = --test leases --test copy --test sessions --test steering --test operations --test plugins --test tools --test grants --test mcp --test archive_outbox --test tenant_hooks
 
 test-db:
 	TEST_DATABASE_URL='$(TEST_DATABASE_URL)' cargo test --locked

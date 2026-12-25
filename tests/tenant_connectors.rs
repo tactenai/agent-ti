@@ -283,6 +283,30 @@ async fn test_running_agent_tenant_connectors_and_gateway_dispatch() {
     assert!(globex_names.contains(&"crm_whoami"));
     assert!(!globex_names.contains(&"crm_echo"));
 
+    // A tool bound as a tenant's hook is no context variable, no result of a search, and not offered.
+    let config = |hooks: serde_json::Value| {
+        agent_ti::tenant_config::TenantConfig::from_content(1, "d", &json!({"hooks": hooks}), &[])
+    };
+    let bound = config(
+        json!([{"id": "a", "on": "before_tool_call", "connector": "con_a", "tool": "echo", "match": ["collab:*"]}]),
+    );
+    let other = config(
+        json!([{"id": "a", "on": "before_tool_call", "connector": "con_gone", "tool": "echo", "match": ["collab:*"]}]),
+    );
+    let chat = agent.config.profiles.get("chat").unwrap();
+    for (config, found) in [(&bound, false), (&other, true)] {
+        let variable = agent.grant_tool("crm:echo", "ten_acme", Some(config));
+        let hits = agent
+            .search_tools("crm_echo", 8, "ten_acme", chat, Some(config))
+            .await;
+        let offered = agent
+            .offered("ten_acme", chat, &["crm_echo".into()], Some(config))
+            .await;
+        assert_eq!(variable.is_some(), found);
+        assert_eq!(hits.iter().any(|h| h.tool.name == "crm_echo"), found);
+        assert_eq!(!offered.is_empty(), found);
+    }
+
     // 6. Test direct dispatch to gateway
     let profile = agent.config.profiles.get("chat").unwrap();
     let acme_offered = agent
