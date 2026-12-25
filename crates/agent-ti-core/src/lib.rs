@@ -334,12 +334,34 @@ pub trait ModelPort: Send + Sync {
 pub trait ToolPort: Send + Sync {
     fn invoke<'a>(&'a self, call: ToolCall) -> BoxFuture<'a, Result<ToolOutcome, ExecutionError>>;
 }
+/// What the hooks made of a turn's answer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum FinalAnswer {
+    Keep,
+    /// Back to the model with this, and it answers again. The turn keeps neither the answer nor this.
+    Continue {
+        correction: String,
+    },
+    /// This is the answer, and who wrote it.
+    Replace {
+        text: String,
+        source: String,
+    },
+}
 pub trait ExecutionHooks: Send + Sync {
+    /// `last` when the model can't go on, so `Continue` would fail the run.
     fn on_final_answer<'a>(
         &'a self,
         _answer: &'a Message,
-    ) -> BoxFuture<'a, Result<Option<String>, ExecutionError>> {
-        Box::pin(async { Ok(None) })
+        _last: bool,
+    ) -> BoxFuture<'a, Result<FinalAnswer, ExecutionError>> {
+        Box::pin(async { Ok(FinalAnswer::Keep) })
+    }
+    /// Whether the person sees nothing before `on_final_answer` has passed it: then text beside
+    /// tool calls is dropped, unless it turns out to be the turn's answer.
+    fn holds(&self) -> bool {
+        false
     }
     fn post_tools(&self) -> BoxFuture<'_, Result<Vec<Message>, ExecutionError>> {
         Box::pin(async { Ok(Vec::new()) })
@@ -478,6 +500,14 @@ pub async fn execute_with_hooks(
 ) -> Result<TurnResult, ExecutionError> {
     let mut transcript = history;
     let first = transcript.len();
+    // What the model reads and the turn doesn't keep: answers sent back, and why.
+    let mut dropped = std::collections::BTreeSet::new();
+    let kept = |transcript: &[Message], dropped: &std::collections::BTreeSet<usize>| {
+        let turn = transcript.iter().enumerate().skip(first);
+        turn.filter(|(i, _)| !dropped.contains(i))
+            .map(|(_, m)| m.clone())
+            .collect::<Vec<_>>()
+    };
     let mut input_tokens = 0;
     let mut output_tokens = 0;
     let mut tools = tools;
@@ -553,18 +583,32 @@ pub async fn execute_with_hooks(
             }
             message = Message::text("assistant", NOTHING_SAID);
         }
+        if !calls.is_empty() && hooks.holds() {
+            message.content.clear();
+        }
         transcript.push(message);
+        let spoke = transcript.len() - 1;
         if calls.is_empty() {
-            if let Some(continuation) = hooks.on_final_answer(transcript.last().unwrap()).await? {
-                if last {
-                    return Err(ExecutionError::ToolRoundLimit);
+            match hooks.on_final_answer(&transcript[spoke], last).await? {
+                FinalAnswer::Keep => {}
+                FinalAnswer::Continue { correction } => {
+                    if last {
+                        return Err(ExecutionError::ToolRoundLimit);
+                    }
+                    transcript.push(Message::text("user", correction));
+                    dropped.extend([spoke, spoke + 1]);
+                    round += 1;
+                    continue;
                 }
-                transcript.push(Message::text("user", continuation));
-                round += 1;
-                continue;
+                FinalAnswer::Replace { text, source } => {
+                    transcript[spoke] = Message {
+                        source: Some(source),
+                        ..Message::text("assistant", text)
+                    };
+                }
             }
             return Ok(TurnResult {
-                messages: transcript[first..].to_vec(),
+                messages: kept(&transcript, &dropped),
                 input_tokens,
                 output_tokens,
             });
@@ -617,10 +661,31 @@ pub async fn execute_with_hooks(
         let steered = hooks.post_tools().await?;
         if handed_over && steered.is_empty() {
             if !said.is_empty() {
-                transcript.push(Message::text("assistant", said));
+                let mut answer = Message::text("assistant", said);
+                match hooks.on_final_answer(&answer, false).await? {
+                    FinalAnswer::Keep => {}
+                    FinalAnswer::Continue { correction } => {
+                        // It was said beside the calls too.
+                        transcript[spoke].content.clear();
+                        transcript.push(answer);
+                        transcript.push(Message::text("user", correction));
+                        dropped.extend([transcript.len() - 2, transcript.len() - 1]);
+                        nudged = false;
+                        round += 1;
+                        continue;
+                    }
+                    FinalAnswer::Replace { text, source } => {
+                        transcript[spoke].content.clear();
+                        answer = Message {
+                            source: Some(source),
+                            ..Message::text("assistant", text)
+                        };
+                    }
+                }
+                transcript.push(answer);
             }
             return Ok(TurnResult {
-                messages: transcript[first..].to_vec(),
+                messages: kept(&transcript, &dropped),
                 input_tokens,
                 output_tokens,
             });

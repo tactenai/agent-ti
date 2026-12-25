@@ -95,6 +95,8 @@ What's different in results:
 
 agent-pi's events, plus `greeting.delta` on a streamed `session.greet`. Events are kept in SQLite, so `Last-Event-ID` resumes across a restart, except text and thinking deltas, which come from memory; a reply in progress at a crash is run again.
 
+`message.end`'s `text` is the whole message and replaces what streamed of it, because a tenant's check may have changed the answer ([tenant-hooks.md](tenant-hooks.md)); its `source` then names the check. `stopReason: "withdrawn"`, with an empty `text`, takes the message back: a plugin or a check sent it back to the model, and the next answer follows as a new message.
+
 ## A failed run
 
 A run that fails says why in words a person can act on, and keeps saying it:

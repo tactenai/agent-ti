@@ -2220,7 +2220,7 @@ async fn manifest(host: Arc<Host>, name: Option<String>, headers: HeaderMap) -> 
         capabilities.push("tenant_config");
     }
     if crate::tenant_hooks::enabled(&agent) && agent.tenant_connectors.is_some() {
-        capabilities.push("tenant_hooks");
+        capabilities.extend(["tenant_hooks", "tenant_answer_hooks"]);
     }
     let models: Vec<&String> = agent.config.models.keys().collect();
     let mut manifest = json!({

@@ -102,6 +102,8 @@ struct Fakes {
     /// A hook tool's results by tool, the last one repeated.
     answers: Arc<Mutex<HashMap<String, Vec<Value>>>>,
     delay_ms: Arc<Mutex<u64>>,
+    /// How long a module's tool takes.
+    tool_delay_ms: Arc<Mutex<u64>>,
 }
 
 impl Fakes {
@@ -151,6 +153,7 @@ async fn model(State(f): State<Fakes>, Json(body): Json<Value>) -> Response {
             json!({"choices": [{"delta": {}, "finish_reason": "stop"}]}),
         ],
         None => vec![
+            json!({"choices": [{"delta": {"content": step["text"].as_str().unwrap_or(""), "reasoning_content": step["thinks"].as_str().unwrap_or("")}}]}),
             json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call_1", "function": {"name": step["tool"], "arguments": step["args"].to_string()}}]}}]}),
             json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}),
         ],
@@ -184,10 +187,15 @@ async fn modules(State(f): State<Fakes>, Json(body): Json<Value>) -> Response {
         ),
         tool("customer_get", json!({"type": "object"})),
     ]);
-    mcp(&body, tools, |params| {
+    let answer = mcp(&body, tools, |params| {
         f.calls.lock().unwrap().push(params.clone());
         json!({"content": [{"type": "text", "text": "done"}]})
-    })
+    });
+    if body["method"] == "tools/call" {
+        let delay = *f.tool_delay_ms.lock().unwrap();
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+    }
+    answer
 }
 
 async fn connector(
@@ -262,7 +270,34 @@ struct Ti {
     base: String,
     issuer: String,
     fakes: Fakes,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
+    /// Its own runtime, so a test can end the process's work at once.
+    server: Option<tokio::runtime::Runtime>,
+}
+impl Drop for Ti {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn serve(dir: &std::path::Path) -> tokio::runtime::Runtime {
+    let host = agent_ti_config::load_host(&dir.join("host.json"), &|_| None).unwrap();
+    let plugins = PluginCatalog::builtin()
+        .with("acme", |_, _| Ok(Arc::new(Acme)))
+        .unwrap();
+    let server = tokio::runtime::Runtime::new().unwrap();
+    server.spawn(async move { agent_ti::server::start_with(host, plugins).await.unwrap() });
+    server
+}
+async fn ready(base: &str) {
+    for _ in 0..200 {
+        let ready = reqwest::get(format!("{base}/readyz")).await;
+        if ready.is_ok_and(|r| r.status().is_success()) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("agent-ti didn't start");
 }
 
 /// A running agent-ti, with `guardrails` and `acme` and hooks on.
@@ -307,7 +342,8 @@ async fn ti_with(gateway: bool) -> Ti {
         "models": {"main": {"provider": "openai-compatible", "modelId": "main", "baseUrl": format!("{url}/v1")}},
         "defaultProfile": "chat",
         "profiles": {
-            "chat": {"model": "main", "alwaysOnTools": ["*"]},
+            "chat": {"model": "main", "alwaysOnTools": ["*"], "thinkingEvents": true},
+            "front": {"model": "main", "alwaysOnTools": ["*"], "thinkingEvents": true, "endTurnTools": ["customer_get"]},
             "voice": {"model": "main", "alwaysOnTools": ["*"], "speech": true}
         },
         "instructions": [{"name": "base", "file": "base.md", "tag": false}],
@@ -335,28 +371,72 @@ async fn ti_with(gateway: bool) -> Ti {
     });
     let file = dir.path().join("host.json");
     std::fs::write(&file, host.to_string()).unwrap();
-    let host = agent_ti_config::load_host(&file, &|_| None).unwrap();
-    let plugins = PluginCatalog::builtin()
-        .with("acme", |_, _| Ok(Arc::new(Acme)))
-        .unwrap();
-    tokio::spawn(async move { agent_ti::server::start_with(host, plugins).await.unwrap() });
+    let server = Some(serve(dir.path()));
     let base = format!("http://127.0.0.1:{port}");
-    for _ in 0..200 {
-        let ready = reqwest::get(format!("{base}/readyz")).await;
-        if ready.is_ok_and(|r| r.status().is_success()) {
-            return Ti {
-                base,
-                issuer: url,
-                fakes,
-                _dir: dir,
-            };
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+    ready(&base).await;
+    Ti {
+        base,
+        issuer: url,
+        fakes,
+        dir,
+        server,
     }
-    panic!("agent-ti didn't start");
 }
 
 impl Ti {
+    /// Ends the process's work where it is, as a crash does.
+    fn stop(&mut self) {
+        if let Some(server) = self.server.take() {
+            server.shutdown_background();
+        }
+    }
+    async fn restart(&mut self) {
+        self.stop();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        self.server = Some(serve(self.dir.path()));
+        ready(&self.base).await;
+    }
+    /// Everything a client that was there from the start is sent, live text included.
+    async fn watch(&self, user: &str, session: &str) -> Arc<Mutex<Vec<Value>>> {
+        use futures_util::StreamExt;
+        let mut stream = reqwest::Client::new()
+            .get(format!("{}/agent", self.base))
+            .bearer_auth(self.token(user, "acme"))
+            .header("agent-session-id", session)
+            .header("accept", "text/event-stream")
+            .send()
+            .await
+            .unwrap()
+            .bytes_stream();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let out = seen.clone();
+        tokio::spawn(async move {
+            let mut text = String::new();
+            while let Some(Ok(chunk)) = stream.next().await {
+                text.push_str(&String::from_utf8_lossy(&chunk));
+                while let Some(end) = text.find('\n') {
+                    let line: String = text.drain(..=end).collect();
+                    let event = line.strip_prefix("data: ");
+                    let event = event.and_then(|l| serde_json::from_str::<Value>(l).ok());
+                    out.lock()
+                        .unwrap()
+                        .extend(event.map(|e| e["params"].clone()));
+                }
+            }
+        });
+        seen
+    }
+    /// One watched turn to its end: the session, what the client was sent, and the transcript.
+    async fn watched(&self, params: Value) -> (String, Vec<Value>, Vec<Value>) {
+        let session = self.session("u1", params).await;
+        let seen = self.watch("u1", &session).await;
+        let (status, v) = self.send("u1", &session, "r1", "Refund it").await;
+        assert_eq!(status, 200, "{v}");
+        ended(&seen).await;
+        let events = seen.lock().unwrap().clone();
+        let messages = self.messages("u1", &session).await;
+        (session, events, messages)
+    }
     async fn call(
         &self,
         user: &str,
@@ -471,6 +551,57 @@ impl Ti {
     }
 }
 
+async fn ended(seen: &Arc<Mutex<Vec<Value>>>) {
+    for _ in 0..300 {
+        if seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e["type"] == "run.finished")
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the run didn't end: {:?}", seen.lock().unwrap());
+}
+/// `type:stopReason:text` of the events with text.
+fn texts(events: &[Value]) -> Vec<String> {
+    let text = |e: &Value, k: &str| e[k].as_str().unwrap_or_default().to_owned();
+    events
+        .iter()
+        .filter(|e| {
+            ["text.delta", "message.end", "speech"].contains(&e["type"].as_str().unwrap_or(""))
+        })
+        .map(|e| {
+            format!(
+                "{}:{}:{}",
+                text(e, "type"),
+                text(e, "stopReason"),
+                text(e, "text")
+            )
+        })
+        .collect()
+}
+/// The transcript's answers, and who wrote the last.
+fn said(messages: &[Value]) -> (Vec<String>, String) {
+    let answers = messages
+        .iter()
+        .filter(|m| m["role"] == "assistant")
+        .collect::<Vec<_>>();
+    let texts = answers
+        .iter()
+        .map(|m| m["text"].as_str().unwrap().to_owned());
+    let source = answers.last().map(|m| m["source"].as_str().unwrap_or(""));
+    (texts.collect(), source.unwrap_or("").to_owned())
+}
+fn on_answers(extra: Value) -> Value {
+    let mut b = json!({"id": "promises", "on": "on_final_answer", "connector": "con_1", "tool": "check_answer", "onFailure": "block"});
+    for (k, v) in extra.as_object().unwrap() {
+        b[k] = v.clone();
+    }
+    b
+}
 fn on_refunds(extra: Value) -> Value {
     let mut b = json!({"id": "refund", "on": "before_tool_call", "connector": "con_1", "tool": "check_refund", "match": ["crm:refund_*"]});
     for (k, v) in extra.as_object().unwrap() {
@@ -860,7 +991,7 @@ async fn unknown_rules_stop_owned_tools_and_not_chat() {
     *f.control_down.lock().unwrap() = false;
     f.configure(
         "u2",
-        json!({"hooks": [{"id": "x", "on": "on_final_answer", "connector": "con_1", "tool": "t"}]}),
+        json!({"hooks": [{"id": "x", "on": "before_model_request", "connector": "con_1", "tool": "t", "onFailure": "allow"}]}),
     );
     f.refund(json!({"amount": 10}));
     let session = ti.session("u2", json!({})).await;
@@ -890,12 +1021,10 @@ async fn the_manifest_says_hooks_run() {
         .json()
         .await
         .unwrap();
-    assert!(
-        manifest["capabilities"]
-            .to_string()
-            .contains("tenant_hooks"),
-        "{manifest}"
-    );
+    for name in ["tenant_hooks", "tenant_answer_hooks"] {
+        let has = manifest["capabilities"].as_array().unwrap();
+        assert!(has.contains(&json!(name)), "{manifest}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -916,9 +1045,21 @@ async fn plugin_hooks_run_in_the_worker() {
     );
 
     f.model(&[json!("I guarantee it")]);
-    ti.turn().await;
+    let (_, events, messages) = ti.watched(json!({})).await;
     let last = f.model_requests.lock().unwrap().last().unwrap().to_string();
     assert!(last.contains("Don't promise; rephrase."), "{last}");
+    // The person's transcript has neither the answer sent back nor a correction as theirs.
+    assert_eq!(messages.len(), 2, "{messages:?}");
+    assert_eq!(said(&messages).0, ["ok"]);
+    assert_eq!(
+        texts(&events),
+        [
+            "text.delta::I guarantee it",
+            "message.end:withdrawn:",
+            "text.delta::ok",
+            "message.end:stop:ok"
+        ]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -980,4 +1121,451 @@ async fn without_a_tool_gateway_it_starts_and_a_check_goes_unanswered() {
     assert!(f.tool_result().contains("check didn't answer"));
     let records = ti.records("u1", &session).await;
     assert_eq!(records[0]["decision"], "failure", "{records:?}");
+}
+
+const PROMISE: &str = "It ships on Monday";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_check_corrects_what_was_shown() {
+    let ti = ti().await;
+    let f = &ti.fakes;
+    f.bind(json!([on_answers(json!({}))]));
+    let shown = format!("text.delta::{PROMISE}");
+    for (answer, last, source, events) in [
+        (
+            json!({"decision": "allow"}),
+            PROMISE,
+            "",
+            vec![shown.clone(), format!("message.end:stop:{PROMISE}")],
+        ),
+        (
+            json!({"decision": "rewrite", "text": "Ask us for dates"}),
+            "Ask us for dates",
+            "hook:promises",
+            vec![shown.clone(), "message.end:stop:Ask us for dates".into()],
+        ),
+        (
+            json!({"decision": "block", "reason": "Ask sales"}),
+            "Ask sales",
+            "hook:promises",
+            vec![shown.clone(), "message.end:stop:Ask sales".into()],
+        ),
+        // Not an answer this hook has: the check failed, and must answer.
+        (
+            json!({"decision": "reject", "reason": "No"}),
+            "Your organization's check didn't answer, so this answer can't be shown. Try again in a moment.",
+            "hook:promises",
+            vec![],
+        ),
+    ] {
+        f.hooks.lock().unwrap().clear();
+        f.answer("check_answer", std::slice::from_ref(&answer));
+        f.model(&[json!(PROMISE)]);
+        let (session, seen, messages) = ti.watched(json!({})).await;
+        assert_eq!(
+            said(&messages),
+            (vec![last.to_owned()], source.to_owned()),
+            "{answer}"
+        );
+        if !events.is_empty() {
+            assert_eq!(texts(&seen), events, "{answer}");
+        }
+        let end = seen.iter().rfind(|e| e["type"] == "message.end").unwrap();
+        assert_eq!(end["source"].as_str().unwrap_or(""), source);
+        assert_eq!(seen.last().unwrap()["status"], "completed", "{answer}");
+        // The record says what was decided, and never the text.
+        let records = ti.records("u1", &session).await;
+        assert_eq!(
+            records.len(),
+            usize::from(answer["decision"] != "allow"),
+            "{records:?}"
+        );
+        assert!(!json!(records).to_string().contains("Monday"));
+        let asked = f.asked();
+        assert_eq!(asked[0]["header"], "on_final_answer");
+        let sent = &asked[0]["arguments"];
+        assert_eq!(
+            (&sent["text"], &sent["shown"], &sent["revisions_left"]),
+            (&json!(PROMISE), &json!(true), &json!(2))
+        );
+        assert!(!sent.to_string().contains("Refund it"), "{sent}");
+    }
+    let metrics = ti.metrics().await;
+    assert!(
+        metrics.contains("on_final_answer") && metrics.contains("rewrite"),
+        "{metrics}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_goes_back_twice_at_most() {
+    let ti = ti().await;
+    let f = &ti.fakes;
+    let revise = json!({"decision": "revise", "reason": "Don't promise a date"});
+    // Better the second time. The first check allows both, and is asked about both.
+    f.bind(json!([
+        on_answers(json!({"id": "first", "tool": "check_first"})),
+        on_answers(json!({}))
+    ]));
+    f.answer("check_first", &[json!({"decision": "allow"})]);
+    f.answer(
+        "check_answer",
+        &[revise.clone(), json!({"decision": "allow"})],
+    );
+    f.model(&[json!(PROMISE), json!("Soon")]);
+    let (session, events, messages) = ti.watched(json!({})).await;
+    assert_eq!(messages.len(), 2, "{messages:?}");
+    assert_eq!(said(&messages).0, ["Soon"]);
+    assert_eq!(
+        texts(&events),
+        [
+            format!("text.delta::{PROMISE}"),
+            "message.end:withdrawn:".into(),
+            "text.delta::Soon".into(),
+            "message.end:stop:Soon".into()
+        ]
+    );
+    let ids: Vec<_> = events
+        .iter()
+        .filter(|e| e["type"] == "message.end")
+        .map(|e| e["messageId"].clone())
+        .collect();
+    assert_ne!(ids[0], ids[1]);
+    // A client that comes back later is told the same.
+    let later = ti.events("u1", &session).await;
+    let ends: Vec<_> = texts(&later)
+        .into_iter()
+        .filter(|t| t.starts_with("message"))
+        .collect();
+    assert_eq!(ends, ["message.end:withdrawn:", "message.end:stop:Soon"]);
+    let asked = f.asked();
+    let tools: Vec<_> = asked
+        .iter()
+        .map(|a| a["tool"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        tools,
+        ["check_first", "check_answer", "check_first", "check_answer"]
+    );
+    assert_ne!(
+        asked[1]["arguments"]["call_id"],
+        asked[3]["arguments"]["call_id"]
+    );
+    let last = f.model_requests.lock().unwrap().last().unwrap().to_string();
+    assert!(
+        last.contains("Don't promise a date") && last.contains(PROMISE),
+        "{last}"
+    );
+
+    // The next turn's model reads neither.
+    let session = ti.session("u1", json!({})).await;
+    f.answer(
+        "check_answer",
+        &[revise.clone(), json!({"decision": "allow"})],
+    );
+    f.model(&[json!(PROMISE), json!("Soon")]);
+    ti.send("u1", &session, "r1", "When?").await;
+    ti.until("u1", &session, "Soon").await;
+    ti.send("u1", &session, "r2", "Thanks").await;
+    ti.until("u1", &session, "ok").await;
+    let last = f.model_requests.lock().unwrap().last().unwrap().to_string();
+    assert!(
+        !last.contains("promise a date") && !last.contains(PROMISE),
+        "{last}"
+    );
+
+    // Never satisfied: asking a third time is no answer, and the binding says what then.
+    for (on_failure, end) in [("allow", "Third"), ("block", "didn't answer")] {
+        f.hooks.lock().unwrap().clear();
+        f.bind(json!([on_answers(json!({"onFailure": on_failure}))]));
+        f.answer("check_answer", std::slice::from_ref(&revise));
+        f.model(&[json!("First"), json!("Second"), json!("Third")]);
+        // Someone new, whose configuration nobody has a copy of.
+        let user = format!("u_{on_failure}");
+        let session = ti.session(&user, json!({})).await;
+        ti.send(&user, &session, "r1", "When?").await;
+        let messages = ti.until(&user, &session, end).await;
+        assert_eq!(said(&messages).0.len(), 1, "{messages:?}");
+        let left: Vec<_> = f
+            .asked()
+            .iter()
+            .map(|a| a["arguments"]["revisions_left"].clone())
+            .collect();
+        assert_eq!(left, [2, 1, 0]);
+        let records = ti.records(&user, &session).await;
+        assert_eq!(records.last().unwrap()["decision"], "failure");
+        assert_eq!(records.last().unwrap()["on_failure"], on_failure);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tenants_text_passes_the_platforms_checks() {
+    let ti = ti().await;
+    let f = &ti.fakes;
+    f.bind(json!([on_answers(json!({}))]));
+    f.answer(
+        "check_answer",
+        &[
+            json!({"decision": "rewrite", "text": "We guarantee it"}),
+            json!({"decision": "allow"}),
+        ],
+    );
+    f.model(&[json!(PROMISE)]);
+    let (_, events, messages) = ti.watched(json!({})).await;
+    assert_eq!(said(&messages).0, ["ok"]);
+    assert!(!json!([events, messages]).to_string().contains("guarantee"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_answer_isnt_seen_before_it_passes() {
+    let ti = ti().await;
+    let f = &ti.fakes;
+    f.bind(json!([on_answers(json!({"hold": true, "inCalls": false}))]));
+    let steps = [
+        json!({"tool": "refund_create", "args": {"amount": 5}, "text": "SECRET one", "thinks": "SECRET two"}),
+        json!("SECRET three"),
+        json!("Fine"),
+    ];
+    // Sent back, then passed: the good answer comes whole, and nothing else.
+    f.answer(
+        "check_answer",
+        &[
+            json!({"decision": "revise", "reason": "No"}),
+            json!({"decision": "allow"}),
+        ],
+    );
+    f.model(&steps);
+    let (_, events, messages) = ti.watched(json!({})).await;
+    assert_eq!(
+        texts(&events),
+        ["text.delta::Fine", "message.end:stop:Fine"]
+    );
+    assert!(
+        events.iter().any(|e| e["type"] == "tool.finished"),
+        "{events:?}"
+    );
+    let all = json!([events, messages]).to_string();
+    assert!(!all.contains("SECRET"), "{all}");
+    assert_eq!(f.asked()[0]["arguments"]["shown"], false);
+    // Nor does the model read back what it said beside the call.
+    let last = f.model_requests.lock().unwrap().last().unwrap().to_string();
+    assert!(
+        !last.contains("SECRET one") && last.contains("SECRET three"),
+        "{last}"
+    );
+
+    // Blocked, and unanswered.
+    for (answer, end) in [
+        (
+            json!({"decision": "block", "reason": "Ask sales"}),
+            "Ask sales",
+        ),
+        (json!({}), "didn't answer"),
+    ] {
+        f.answer("check_answer", &[answer]);
+        f.model(&steps[..2]);
+        let (_, events, messages) = ti.watched(json!({})).await;
+        let all = json!([events, messages]).to_string();
+        assert!(!all.contains("SECRET"), "{all}");
+        assert!(said(&messages).0.last().unwrap().contains(end));
+        assert!(
+            messages.iter().any(|m| m["role"] == "tool"),
+            "what the tools did is kept"
+        );
+    }
+
+    // Stopped while the check is asked: nothing of it is shown.
+    *f.delay_ms.lock().unwrap() = 1400;
+    f.model(&[json!("SECRET three")]);
+    let session = ti.session("u1", json!({})).await;
+    let seen = ti.watch("u1", &session).await;
+    ti.send("u1", &session, "r1", "Refund it").await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    ti.call("u1", "session.cancel", json!({}), Some(&session))
+        .await;
+    ended(&seen).await;
+    let messages = ti.messages("u1", &session).await;
+    let all = json!([*seen.lock().unwrap(), messages]).to_string();
+    assert!(all.contains("aborted") && !all.contains("SECRET"), "{all}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_check_that_holds_holds_for_all() {
+    let ti = ti().await;
+    let f = &ti.fakes;
+    f.bind(json!([
+        on_answers(json!({"id": "style", "tool": "check_style"})),
+        on_answers(json!({"hold": true, "inCalls": false}))
+    ]));
+    f.answer(
+        "check_style",
+        &[json!({"decision": "rewrite", "text": "Styled"})],
+    );
+    f.answer("check_answer", &[json!({"decision": "allow"})]);
+    f.model(&[json!(PROMISE)]);
+    let (_, events, messages) = ti.watched(json!({})).await;
+    assert_eq!(
+        texts(&events),
+        ["text.delta::Styled", "message.end:stop:Styled"]
+    );
+    assert_eq!(said(&messages).1, "hook:style");
+    // Each sees what the one before it wrote.
+    let asked = f.asked();
+    assert_eq!(asked[1]["arguments"]["text"], "Styled");
+    assert_eq!(asked[0]["arguments"]["shown"], false);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn calls_are_checked_only_when_the_answer_waits() {
+    let ti = ti().await;
+    let f = &ti.fakes;
+    f.answer(
+        "check_answer",
+        &[json!({"decision": "rewrite", "text": "Ask us."})],
+    );
+    // In a call, one that doesn't hold or doesn't say so isn't asked, and speech starts as usual.
+    for (n, extra) in [
+        json!({}),
+        json!({"hold": true, "inCalls": false}),
+        json!({"hold": true, "inCalls": true}),
+    ]
+    .iter()
+    .enumerate()
+    {
+        f.bind(json!([on_answers(extra.clone())]));
+        f.model(&[json!("It ships on Monday.")]);
+        let user = format!("u{n}");
+        let session = ti.session(&user, json!({"profile": "voice"})).await;
+        let seen = ti.watch(&user, &session).await;
+        ti.send(&user, &session, "r1", "When?").await;
+        ended(&seen).await;
+        let events = seen.lock().unwrap().clone();
+        let speech: Vec<_> = texts(&events)
+            .into_iter()
+            .filter(|t| t.starts_with("speech"))
+            .collect();
+        let checked = n == 2;
+        assert_eq!(
+            speech,
+            [if checked {
+                "speech::Ask us."
+            } else {
+                "speech::It ships on Monday."
+            }],
+            "{extra}"
+        );
+        assert_eq!(f.asked().len(), usize::from(checked), "{extra}");
+        assert!(!checked || !json!(events).to_string().contains("Monday"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_childs_answer_isnt_checked_nor_shown_live() {
+    let ti = ti().await;
+    let f = &ti.fakes;
+    f.bind(json!([on_answers(json!({"hold": true, "inCalls": false}))]));
+    f.answer("check_answer", &[json!({"decision": "allow"})]);
+    f.model(&[
+        json!({"tool": "agent_helper", "args": {"task": "Look"}}),
+        json!("the helper is done"),
+        json!("All done"),
+    ]);
+    let (_, events, messages) = ti.watched(json!({})).await;
+    assert_eq!(said(&messages).0.last().unwrap(), "All done");
+    let asked = f.asked();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert_eq!(asked[0]["arguments"]["text"], "All done");
+    assert_eq!(
+        texts(&events),
+        ["text.delta::All done", "message.end:stop:All done"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restarted_run_follows_the_decision_it_had() {
+    let mut ti = ti().await;
+    let f = ti.fakes.clone();
+    f.bind(json!([on_answers(json!({}))]));
+    f.answer(
+        "check_answer",
+        &[
+            json!({"decision": "revise", "reason": "No dates"}),
+            json!({"decision": "allow"}),
+        ],
+    );
+    f.model(&[
+        json!(PROMISE),
+        json!({"tool": "refund_create", "args": {"amount": 5}}),
+        json!("Soon"),
+    ]);
+    *f.tool_delay_ms.lock().unwrap() = 3000;
+    let session = ti.session("u1", json!({})).await;
+    ti.send("u1", &session, "r1", "When?").await;
+    for _ in 0..100 {
+        if !f.made().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!((f.made().len(), f.asked().len()), (1, 1));
+    ti.restart().await;
+    let messages = ti.until("u1", &session, "Soon").await;
+    assert!(!json!(messages).to_string().contains("Monday"));
+    let asked: Vec<_> = f
+        .asked()
+        .iter()
+        .map(|a| a["arguments"]["text"].clone())
+        .collect();
+    assert_eq!(asked, [json!(PROMISE), json!("Soon")]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_that_ends_on_a_tool_is_checked() {
+    let ti = ti().await;
+    let f = &ti.fakes;
+    let step = json!({"tool": "customer_get", "args": {}, "text": PROMISE, "thinks": "hm"});
+    for hold in [false, true] {
+        let user = format!("u_{hold}");
+        f.bind(json!([on_answers(json!({"hold": hold, "inCalls": false}))]));
+        // Without a check's word, nothing else is asked of the model.
+        f.model_requests.lock().unwrap().clear();
+        f.answer(
+            "check_answer",
+            &[json!({"decision": "block", "reason": "Ask sales"})],
+        );
+        f.model(std::slice::from_ref(&step));
+        let session = ti.session(&user, json!({"profile": "front"})).await;
+        let seen = ti.watch(&user, &session).await;
+        ti.send(&user, &session, "r1", "Who?").await;
+        ended(&seen).await;
+        let messages = ti.messages(&user, &session).await;
+        assert_eq!(f.model_requests.lock().unwrap().len(), 1);
+        assert_eq!(said(&messages).0.last().unwrap(), "Ask sales");
+        assert!(
+            !json!(messages).to_string().contains("Monday"),
+            "{messages:?}"
+        );
+        let events = json!(*seen.lock().unwrap()).to_string();
+        // Live text and thinking are what holding keeps back.
+        assert_eq!(events.contains("Monday"), !hold, "{events}");
+        assert_eq!(events.contains("thinking.delta"), !hold, "{events}");
+
+        // Sent back: the model goes on after the tool.
+        f.answer(
+            "check_answer",
+            &[
+                json!({"decision": "revise", "reason": "No dates"}),
+                json!({"decision": "allow"}),
+            ],
+        );
+        f.model(&[step.clone(), json!("Soon")]);
+        let session = ti.session(&user, json!({"profile": "front"})).await;
+        ti.send(&user, &session, "r1", "Who?").await;
+        let messages = ti.until(&user, &session, "Soon").await;
+        assert!(
+            !json!(messages).to_string().contains("Monday"),
+            "{messages:?}"
+        );
+        assert!(messages.iter().any(|m| m["role"] == "tool"));
+    }
 }

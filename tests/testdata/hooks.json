@@ -1,5 +1,5 @@
 {
-  "about": "What a tenant hook's answer leads to. Each case: the hook, the top-level arguments its binding names (empty sends all), the call's arguments or the message's text, the MCP result, and the outcome: allow, block, change (with the arguments the tool then gets), rewrite, reply, reject or failure. See hooks.md. Copy: agent-ti/tests/testdata/hooks.json.",
+  "about": "What a tenant hook's answer leads to. Each case: the hook, the top-level arguments its binding names (empty sends all), the call's arguments or the message's text, the revisions left (2 when not given), the MCP result, and the outcome: allow, block, change (with the arguments the tool then gets), rewrite, reply, reject, revise or failure. See hooks.md. Copy: agent-ti/tests/testdata/hooks.json.",
   "cases": [
     { "name": "tool: allow", "hook": "before_tool_call", "result": { "structuredContent": { "decision": "allow" } }, "outcome": { "kind": "allow" } },
     { "name": "tool: allow as text", "hook": "before_tool_call", "result": { "content": [{ "type": "text", "text": "{\"decision\":\"allow\"}" }] }, "outcome": { "kind": "allow" } },
@@ -26,6 +26,15 @@
     { "name": "message: reply", "hook": "before_prompt", "text": "Hours?", "result": { "structuredContent": { "decision": "reply", "text": "Nine to five." } }, "outcome": { "kind": "reply", "text": "Nine to five." } },
     { "name": "message: reject", "hook": "before_prompt", "text": "Salaries?", "result": { "structuredContent": { "decision": "reject", "reason": "Ask HR about salaries" } }, "outcome": { "kind": "reject", "text": "Ask HR about salaries" } },
     { "name": "message: reject without a reason", "hook": "before_prompt", "text": "Salaries?", "result": { "structuredContent": { "decision": "reject" } }, "outcome": { "kind": "failure" } },
-    { "name": "message: a tool's decision", "hook": "before_prompt", "text": "Hi", "result": { "structuredContent": { "decision": "block", "reason": "No" } }, "outcome": { "kind": "failure" } }
+    { "name": "message: a tool's decision", "hook": "before_prompt", "text": "Hi", "result": { "structuredContent": { "decision": "block", "reason": "No" } }, "outcome": { "kind": "failure" } },
+    { "name": "answer: allow", "hook": "on_final_answer", "text": "We ship on Monday.", "result": {"structuredContent": {"decision": "allow"}}, "outcome": {"kind": "allow"}},
+    { "name": "answer: revise", "hook": "on_final_answer", "text": "We ship on Monday.", "revisions_left": 1, "result": {"structuredContent": {"decision": "revise", "reason": "Don't promise a date"}}, "outcome": {"kind": "revise", "text": "Don't promise a date"}},
+    { "name": "answer: revise with none left", "hook": "on_final_answer", "text": "We ship on Monday.", "revisions_left": 0, "result": {"structuredContent": {"decision": "revise", "reason": "Don't promise a date"}}, "outcome": {"kind": "failure"}},
+    { "name": "answer: revise without a reason", "hook": "on_final_answer", "text": "We ship on Monday.", "revisions_left": 2, "result": {"structuredContent": {"decision": "revise"}}, "outcome": {"kind": "failure"}},
+    { "name": "answer: rewrite", "hook": "on_final_answer", "text": "We ship on Monday.", "revisions_left": 0, "result": {"structuredContent": {"decision": "rewrite", "text": "Ask us for a date."}}, "outcome": {"kind": "rewrite", "text": "Ask us for a date."}},
+    { "name": "answer: rewrite to nothing", "hook": "on_final_answer", "text": "We ship on Monday.", "result": {"structuredContent": {"decision": "rewrite", "text": " "}}, "outcome": {"kind": "failure"}},
+    { "name": "answer: block", "hook": "on_final_answer", "text": "We ship on Monday.", "revisions_left": 0, "result": {"structuredContent": {"decision": "block", "reason": "Ask sales"}}, "outcome": {"kind": "block", "text": "Ask sales"}},
+    { "name": "answer: block without a reason", "hook": "on_final_answer", "text": "We ship on Monday.", "result": {"structuredContent": {"decision": "block"}}, "outcome": {"kind": "failure"}},
+    { "name": "answer: a message's decision", "hook": "on_final_answer", "text": "We ship on Monday.", "result": {"structuredContent": {"decision": "reject", "reason": "No"}}, "outcome": {"kind": "failure"}}
   ]
 }

@@ -508,3 +508,65 @@ fn both_wires_say_when_a_reply_hit_its_limit() {
     };
     assert!(messages("max_tokens") && !messages("end_turn") && !messages("tool_use"));
 }
+
+/// Sends every answer back until the model can't go on, then replaces it.
+struct Strict(Mutex<Vec<bool>>);
+impl ExecutionHooks for Strict {
+    fn on_final_answer<'a>(
+        &'a self,
+        _: &'a Message,
+        last: bool,
+    ) -> BoxFuture<'a, Result<FinalAnswer, ExecutionError>> {
+        Box::pin(async move {
+            self.0.lock().unwrap().push(last);
+            Ok(if last {
+                FinalAnswer::Replace {
+                    text: "ours".into(),
+                    source: "strict".into(),
+                }
+            } else {
+                FinalAnswer::Continue {
+                    correction: "again".into(),
+                }
+            })
+        })
+    }
+}
+#[tokio::test]
+async fn hooks_know_the_last_round_and_can_replace_its_answer() {
+    let model = Recorder(
+        Mutex::new(vec![
+            reply(Message::text("assistant", "one")),
+            reply(calls(vec![call("a", "echo", json!({"v":1}))])),
+            reply(Message::text("assistant", "two")),
+        ]),
+        Mutex::new(vec![]),
+    );
+    let hooks = Strict(Mutex::new(vec![]));
+    let history = vec![Message::text("user", "go")];
+    let result = execute_with_hooks(&spec(), history, echo(), &model, &Echo, &hooks, 4096)
+        .await
+        .unwrap();
+    assert_eq!(*hooks.0.lock().unwrap(), [false, true]);
+    // The model read what the turn doesn't keep.
+    let read = &model.1.lock().unwrap()[2].messages;
+    let read: Vec<_> = read.iter().map(|m| m.content.as_str()).collect();
+    assert_eq!(read[1..4], ["go", "one", "again"]);
+    let kept: Vec<_> = result
+        .messages
+        .iter()
+        .map(|m| (m.role.as_str(), m.content.as_str()))
+        .collect();
+    assert_eq!(
+        kept,
+        [
+            ("assistant", ""),
+            ("tool", r#"{"v":1}"#),
+            ("assistant", "ours")
+        ]
+    );
+    assert_eq!(
+        result.messages.last().unwrap().source.as_deref(),
+        Some("strict")
+    );
+}

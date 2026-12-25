@@ -614,12 +614,19 @@ impl ExecutionHooks for PolicyHooks<'_> {
     fn on_final_answer<'a>(
         &'a self,
         answer: &'a Message,
-    ) -> BoxFuture<'a, Result<Option<String>, ExecutionError>> {
+        _last: bool,
+    ) -> BoxFuture<'a, Result<FinalAnswer, ExecutionError>> {
         Box::pin(async move {
-            self.plugin
+            let correction = self
+                .plugin
                 .on_final_answer(answer, self.ctx)
                 .await
-                .map_err(|_| ExecutionError::Denied)
+                .map_err(|_| ExecutionError::Denied)?;
+            Ok(
+                correction.map_or(FinalAnswer::Keep, |correction| FinalAnswer::Continue {
+                    correction,
+                }),
+            )
         })
     }
 }
@@ -767,13 +774,22 @@ async fn model_and_tool_hooks_pipeline() {
     assert!(!tool_res_2.is_error);
     assert_eq!(tool_res_2.content, "token=*** hi");
 
-    // Verify that the continuation message was injected by on_final_answer
-    let cont = result
-        .messages
-        .iter()
-        .find(|m| m.role == "user" && m.content.contains("Do not promise guarantees"))
-        .unwrap();
-    assert_eq!(cont.content, "Do not promise guarantees; rephrase.");
+    // The model read the correction after its answer, and the turn keeps neither.
+    let requests = script.seen_messages.lock().unwrap();
+    let read = requests.last().unwrap();
+    assert_eq!(read[read.len() - 2].content, "I guarantee it works.");
+    assert_eq!(
+        read[read.len() - 1].content,
+        "Do not promise guarantees; rephrase."
+    );
+    assert!(
+        result
+            .messages
+            .iter()
+            .all(|m| m.role != "user" && !m.content.contains("guarantee")),
+        "{:?}",
+        result.messages
+    );
 }
 
 // ---------------------------------------------------------------------------

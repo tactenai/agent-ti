@@ -1,5 +1,5 @@
-//! Tenant hooks (`docs/tenant-hooks.md`): before a tool call and before a message, the harness
-//! asks a tool on the tenant's own connector and follows its answer. The request, the answers and
+//! Tenant hooks (`docs/tenant-hooks.md`): before a tool call, before a message and on an answer, the
+//! harness asks a tool on the tenant's own connector and follows its answer. The request, the answers and
 //! what counts as a failure are the workspace's `contracts/agent/hooks.md`. A hook shapes a run
 //! and never widens its rights: the platform's checks, the tool's schema, the grant and the
 //! gateway's policy still apply to what it allows.
@@ -23,12 +23,15 @@ const MAX_REASON: usize = 500;
 const SOURCE: &str = "tenant-hooks";
 
 const NO_ANSWER: &str = "Your organization's check didn't answer, so this call didn't run. Tell the person what you couldn't do.";
+/// The answer in the place of one whose check must answer and didn't.
+const NO_CHECK: &str = "Your organization's check didn't answer, so this answer can't be shown. Try again in a moment.";
 pub const UNKNOWN: &str = "Your organization's rules for this agent can't be read right now, so this call didn't run. Tell the person, and try again later.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Point {
     BeforeToolCall,
     BeforePrompt,
+    OnFinalAnswer,
 }
 
 impl Point {
@@ -36,12 +39,17 @@ impl Point {
         match self {
             Self::BeforeToolCall => "before_tool_call",
             Self::BeforePrompt => "before_prompt",
+            Self::OnFinalAnswer => "on_final_answer",
         }
     }
     pub fn named(name: &str) -> Option<Self> {
-        [Self::BeforeToolCall, Self::BeforePrompt]
-            .into_iter()
-            .find(|p| p.name() == name)
+        [
+            Self::BeforeToolCall,
+            Self::BeforePrompt,
+            Self::OnFinalAnswer,
+        ]
+        .into_iter()
+        .find(|p| p.name() == name)
     }
 }
 
@@ -61,6 +69,16 @@ pub struct Binding {
     /// Whether a failure stops the call or message.
     pub blocks: bool,
     pub in_calls: bool,
+    /// Whether the person waits for an `on_final_answer` hook to see anything.
+    pub hold: bool,
+}
+
+impl Binding {
+    /// Whether it checks a run's answers. In a call only one that holds can: spoken words can't be
+    /// taken back.
+    fn checks_answers(&self, in_call: bool) -> bool {
+        self.on == Point::OnFinalAnswer && (!in_call || (self.hold && self.in_calls))
+    }
 }
 
 /// A configuration's bindings. `Unknown` when the harness never read the configuration, or can't
@@ -94,6 +112,16 @@ impl Bindings {
             Self::Known(list) => list,
             Self::Unknown => &[],
         }
+    }
+    /// Whether a run's answers are checked, and whether the person waits for that.
+    pub fn on_answers(&self, in_call: bool) -> Option<bool> {
+        let mut checks = self
+            .known()
+            .iter()
+            .filter(|b| b.checks_answers(in_call))
+            .peekable();
+        checks.peek()?;
+        Some(checks.any(|b| b.hold))
     }
     /// Whether a connector's tool is a hook's, which the model is never offered.
     pub fn binds(&self, connector: &str, tool: &str) -> bool {
@@ -144,6 +172,10 @@ fn binding(v: &Value) -> Option<Binding> {
             Value::Null => false,
             b => b.as_bool()?,
         },
+        hold: match &v["hold"] {
+            Value::Null => false,
+            b => b.as_bool()?,
+        },
     })
 }
 
@@ -156,6 +188,7 @@ pub enum Decision {
     Rewrite(String),
     Reply(String),
     Reject(String),
+    Revise(String),
 }
 
 impl Decision {
@@ -167,6 +200,7 @@ impl Decision {
             Self::Rewrite(_) => "rewrite",
             Self::Reply(_) => "reply",
             Self::Reject(_) => "reject",
+            Self::Revise(_) => "revise",
         }
     }
 }
@@ -208,7 +242,18 @@ pub fn decide(on: Point, result: &Value) -> Result<Decision, &'static str> {
         (Point::BeforePrompt, "rewrite") => Ok(Decision::Rewrite(text("text")?)),
         (Point::BeforePrompt, "reply") => Ok(Decision::Reply(text("text")?)),
         (Point::BeforePrompt, "reject") => Ok(Decision::Reject(reason()?)),
+        (Point::OnFinalAnswer, "revise") => Ok(Decision::Revise(reason()?)),
+        (Point::OnFinalAnswer, "rewrite") => Ok(Decision::Rewrite(text("text")?)),
+        (Point::OnFinalAnswer, "block") => Ok(Decision::Block(reason()?)),
         _ => Err("the decision isn't one this hook has"),
+    }
+}
+
+/// The answer about an agent's answer: sending it back is one only while a revision is left.
+pub fn decide_answer(result: &Value, revisions_left: usize) -> Result<Decision, &'static str> {
+    match decide(Point::OnFinalAnswer, result)? {
+        Decision::Revise(_) if revisions_left == 0 => Err("no revision is left"),
+        decision => Ok(decision),
     }
 }
 
@@ -250,6 +295,34 @@ pub enum ToolVerdict {
     Go(Option<Value>),
     /// Don't, and tell the model why.
     Stop(String),
+}
+
+/// An agent's answer as its hooks see it.
+pub struct Answer<'a> {
+    /// Names it among the run's answers.
+    pub step: &'a str,
+    pub text: &'a str,
+    /// Whether the person has read it already.
+    pub shown: bool,
+    pub revisions_left: usize,
+    pub in_call: bool,
+}
+
+/// What the hooks of one answer came to.
+pub enum AnswerVerdict {
+    Keep,
+    /// Back to the model, and why.
+    Revise(String),
+    /// The answer, and the source its transcript entry names.
+    Replace {
+        text: String,
+        source: String,
+    },
+    /// The same, in the harness's own words: a hook that must answer didn't.
+    Unchecked {
+        text: String,
+        source: String,
+    },
 }
 
 /// What the hooks of one message came to.
@@ -388,6 +461,47 @@ impl Hooks<'_> {
         out
     }
 
+    /// Asks every binding for an answer, in order, until one stops it. Each sees what the one
+    /// before it wrote.
+    pub async fn answer(&self, answer: Answer<'_>) -> AnswerVerdict {
+        let mut written: Option<(String, String)> = None;
+        let started = Instant::now();
+        for b in self.config.hooks.known() {
+            if !b.checks_answers(answer.in_call) {
+                continue;
+            }
+            let source = format!("hook:{}", b.id);
+            let text = written.as_ref().map_or(answer.text, |(t, _)| t);
+            let asked = Instant::now();
+            let decision = self
+                .ask(
+                    b,
+                    &format!("{}/{}", self.turn_id, answer.step),
+                    json!({"text": text, "shown": answer.shown, "revisions_left": answer.revisions_left}),
+                    started,
+                )
+                .await
+                .and_then(|result| decide_answer(&result, answer.revisions_left));
+            if let Some(record) = self.outcome(b, decision.as_ref(), asked) {
+                self.keep(record).await;
+            }
+            match decision {
+                Ok(Decision::Revise(reason)) => return AnswerVerdict::Revise(reason),
+                Ok(Decision::Block(text)) => return AnswerVerdict::Replace { text, source },
+                Ok(Decision::Rewrite(text)) => written = Some((text, source)),
+                Err(_) if b.blocks => {
+                    let text = NO_CHECK.into();
+                    return AnswerVerdict::Unchecked { text, source };
+                }
+                _ => {}
+            }
+        }
+        match written {
+            Some((text, source)) => AnswerVerdict::Replace { text, source },
+            None => AnswerVerdict::Keep,
+        }
+    }
+
     /// Keeps a record in the session. The model never reads it.
     pub async fn keep(&self, record: Value) {
         let kept = self
@@ -433,7 +547,9 @@ impl Hooks<'_> {
         tracing::info!(%agent, hook, binding = %b.id, tenant = %self.scope.tenant_id, session_id = self.session_id,
             decision, problem = answer.err(), ms, "hook.decision");
         let reason = match answer {
-            Ok(Decision::Block(reason) | Decision::Reject(reason)) => reason.as_str(),
+            Ok(Decision::Block(reason) | Decision::Reject(reason) | Decision::Revise(reason)) => {
+                reason.as_str()
+            }
             Err(problem) => problem,
             _ => "",
         };
@@ -534,7 +650,14 @@ mod tests {
         for case in suite["cases"].as_array().unwrap() {
             let on = Point::named(case["hook"].as_str().unwrap()).unwrap();
             let named = texts(&case["named"]).unwrap();
-            let outcome = decide(on, &case["result"]).and_then(|d| {
+            let decision = match on {
+                Point::OnFinalAnswer => decide_answer(
+                    &case["result"],
+                    case["revisions_left"].as_u64().unwrap_or(2) as usize,
+                ),
+                _ => decide(on, &case["result"]),
+            };
+            let outcome = decision.and_then(|d| {
                 Ok(match d {
                     Decision::Change(new) => {
                         json!({"kind": "change", "arguments": changed(&named, &case["arguments"], new)?})
@@ -543,7 +666,8 @@ mod tests {
                     Decision::Block(ref t)
                     | Decision::Rewrite(ref t)
                     | Decision::Reply(ref t)
-                    | Decision::Reject(ref t) => json!({"kind": d.name(), "text": t}),
+                    | Decision::Reject(ref t)
+                    | Decision::Revise(ref t) => json!({"kind": d.name(), "text": t}),
                 })
             });
             let outcome = outcome.unwrap_or_else(|_| json!({"kind": "failure"}));
@@ -573,7 +697,7 @@ mod tests {
         assert_eq!(known.known()[0].timeout, Duration::from_millis(1500));
         assert!(known.binds("c", "t") && !known.binds("c", "u"));
         for (field, value) in [
-            ("on", json!("on_final_answer")),
+            ("on", json!("before_model_request")),
             ("match", json!([])),
             ("connector", Value::Null),
             ("onFailure", json!("retry")),
@@ -590,5 +714,32 @@ mod tests {
             Bindings::Unknown,
             "no failure choice"
         );
+        let answers = |change: Value| {
+            let mut b = json!({"id": "a", "on": "on_final_answer", "connector": "c", "tool": "t", "onFailure": "allow"});
+            for (k, v) in change.as_object().unwrap() {
+                b[k] = v.clone();
+            }
+            read(json!([b]))
+        };
+        assert_eq!(answers(json!({"onFailure": null})), Bindings::Unknown);
+        assert_eq!(answers(json!({"hold": "yes"})), Bindings::Unknown);
+        for (change, chat, call) in [
+            (json!({}), Some(false), None),
+            (json!({"inCalls": true}), Some(false), None),
+            (json!({"hold": true, "inCalls": false}), Some(true), None),
+            (
+                json!({"hold": true, "inCalls": true}),
+                Some(true),
+                Some(true),
+            ),
+        ] {
+            let b = answers(change.clone());
+            assert_eq!(
+                (b.on_answers(false), b.on_answers(true)),
+                (chat, call),
+                "{change}"
+            );
+        }
+        assert_eq!(known.on_answers(false), None);
     }
 }

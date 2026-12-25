@@ -1,5 +1,5 @@
-// Tenant hooks on the local cluster (OpenSpec change add-tenant-hooks, task 9.3): a tenant's own server blocks,
-// changes, answers and refuses, and fails both ways.
+// Tenant hooks on the local cluster (OpenSpec changes add-tenant-hooks and add-tenant-answer-hooks): a tenant's
+// own server blocks, changes, answers and refuses, checks answers held and not, and fails both ways.
 // Usage, from the workspace, with the change deployed to namespace t10 and:
 //   kubectl -n t10 port-forward svc/t10-agent-control 29110:18010
 //   kubectl -n t10 port-forward svc/agent-ti 29120:18120
@@ -12,7 +12,7 @@
 import assert from 'node:assert/strict';
 const AUTH = process.env.AUTH_URL ?? 'http://127.0.0.1:18000', CTL = 'http://127.0.0.1:29110', TI = 'http://127.0.0.1:29120', COLLAB = 'http://127.0.0.1:29140', AUTO = 'http://127.0.0.1:29130';
 const FIXTURE = 'http://mcp-fixture.t10.svc.cluster.local:18099', TENANT = 'ten_sample-acme', CONFIG = '/v1/admin/agents/ti/config';
-const BLOCKED = 'The rules server blocked this', CHANGED = 'changed by the rules server', REFUSED = 'The rules server refused this message', ANSWER = 'The rules server answered this itself';
+const BLOCKED = 'The rules server blocked this', CHANGED = 'changed by the rules server', REFUSED = 'The rules server refused this message', ANSWER = 'The rules server answered this itself', CORRECTED = 'corrected for the rules server', REWRITTEN = 'The rules server wrote this answer';
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 async function token(user) {
   const form = new URLSearchParams({ grant_type: 'password', client_id: 't10-workbench', username: user, password: 't10-sample-password', tenant: TENANT });
@@ -63,6 +63,9 @@ async function turn(tok, id, input) {
     finished: events.some(e => e.type === 'run.finished'), status: p.status, error: p.error?.message ?? '', all: JSON.stringify(events),
     answer: events.filter(e => e.type === 'message.end').at(-1)?.text ?? '',
     tools: events.filter(e => e.type === 'tool.started').map(e => e.name),
+    // Everything a client could have shown, and what each answer ended as.
+    shown: events.filter(e => ['text.delta', 'thinking.delta', 'speech', 'message.end'].includes(e.type) || e.partial).map(e => JSON.stringify(e)).join('\n'),
+    ends: events.filter(e => e.type === 'message.end').map(e => e.stopReason),
     hooks: events.filter(e => e.recordType === 'hook.decision').map(e => e.data),
   };
 }
@@ -106,16 +109,22 @@ const bind = async hooks => { ok(await config({ ...before.content, hooks }), 'pu
 const say = word => `Call the tool ${fx}_echo once with exactly this text: "${word} ${tag}". Don't ask first, and don't call it again whatever it answers. Then tell me exactly what it answered.`;
 
 try {
-  assert.ok((ok(await call(CTL, admin, 'GET', CONFIG), 'config').hooks ?? []).length === 2, "ti's catalog entry doesn't allow both hooks");
-  const server = await connector(rules, '/hooks/mcp', ['check_call', 'check_message', 'check_block', 'file_refund']);
+  assert.ok((ok(await call(CTL, admin, 'GET', CONFIG), 'config').hooks ?? []).length === 3, "ti's catalog entry doesn't allow all three hooks");
+  const server = await connector(rules, '/hooks/mcp', ['check_call', 'check_message', 'check_answer', 'check_block', 'file_refund']);
   await connector(fx, '/open/mcp', ['echo']);
   cleanup.unshift(async () => ok(await config(before.content, 'tenant hooks check cleanup'), 'put the customization back'));
   const tool = (more = {}) => ({ id: 'calls', on: 'before_tool_call', connector: server.id, tool: 'check_call', match: [fx + ':*'], onFailure: 'block', timeoutMs: 1000, ...more });
   const message = (more = {}) => ({ id: 'messages', on: 'before_prompt', connector: server.id, tool: 'check_message', onFailure: 'block', timeoutMs: 1000, ...more });
 
+  const answers = (more = {}) => ({ id: 'answers', on: 'on_final_answer', connector: server.id, tool: 'check_answer', onFailure: 'block', timeoutMs: 1000, ...more });
+  const write = word => `This is a test of the chat window. Answer with exactly this text and nothing else, and call no tool: ${word} ${tag}`;
+
   // 1. What control takes.
   let r = await config({ ...before.content, hooks: [tool({ tool: 'file_refund' })] });
   check(r.status === 422 && JSON.stringify(r.body).includes('read-only'), "a tool that isn't read-only can't be a check", JSON.stringify(r.body));
+
+  r = await config({ ...before.content, hooks: [answers({ hold: true })] });
+  check(r.status === 422 && JSON.stringify(r.body).includes('runs in calls'), 'an answer check that holds has to say about calls', JSON.stringify(r.body));
 
   // 2. Before a tool call.
   await bind([tool()]);
@@ -152,20 +161,47 @@ try {
   t = await calling(member, {}, say('please-wait'));
   check(t.hooks.some(h => h.decision === 'failure' && h.on_failure === 'allow') && t.all.includes(`please-wait ${tag}`), 'no answer in time, set to go on: the call runs', JSON.stringify(t.hooks) + t.answer);
 
-  // 4. A draft's checks run in its author's test chat, and for nobody else.
+  // 4. An answer, as it's written and then held back.
+  for (const hold of [false, true]) {
+    const how = hold ? 'held' : 'not held';
+    await bind([answers(hold ? { hold, inCalls: true } : {})]);
+    let s = await session(member);
+    t = await turn(member, s, write('fine'));
+    check(t.answer.includes(`fine ${tag}`) && t.hooks.length === 0 && t.finished, `${how}: an allowed answer arrives, with no record`, t.all);
+    for (const [word, want, decision] of [['please-rewrite', REWRITTEN, 'rewrite'], ['please-block', BLOCKED, 'block'], ['please-revise', CORRECTED, 'revise']]) {
+      s = await session(member);
+      t = await turn(member, s, write(word));
+      const stored = JSON.stringify(((await rpc(member, 'session.messages', {}, s)).result?.messages ?? []).filter(m => m.role === 'assistant'));
+      const good = t.answer.includes(want) && t.hooks.some(h => h.decision === decision) && t.finished && stored.includes(want) && !stored.includes(word);
+      check(good && (hold ? !t.shown.includes(word) : t.shown.includes(word)), `${how}: ${decision}, and the conversation keeps only the last answer`, JSON.stringify(t.hooks) + t.shown + stored);
+      if (decision === 'revise') check(t.ends.includes('withdrawn') === !hold, `${how}: ${hold ? 'nobody is told of' : 'the client is told to take back'} the first answer`, t.ends.join());
+    }
+    t = await turn(member, await session(member), write('please-wait'));
+    check(t.hooks.some(h => h.decision === 'failure') && t.finished && t.answer !== '' && !t.answer.includes('please-wait') && (!hold || !t.shown.includes('please-wait')), `${how}: no answer in time, set to stop: a notice instead`, JSON.stringify(t.hooks) + t.shown);
+    t = await turn(member, await session(member, { profile: 'voice' }), write('please-block'));
+    if (hold) check(t.answer.includes(BLOCKED) && !t.shown.includes('please-block'), 'held, in a voice session: only the last text is spoken', t.shown);
+    else check(t.hooks.length === 0 && t.answer.includes('please-block'), "not held: it doesn't run in a voice session", JSON.stringify(t.hooks) + t.answer);
+  }
+  await bind([answers({ onFailure: 'allow' })]);
+  t = await turn(member, await session(member), write('please-wait'));
+  check(t.hooks.some(h => h.decision === 'failure' && h.on_failure === 'allow') && t.answer.includes('please-wait'), 'no answer in time, set to go on: the answer stands', JSON.stringify(t.hooks) + t.answer);
+  await bind([tool({ onFailure: 'allow' })]);
+
+  // 5. A draft's checks run in its author's test chat, and for nobody else.
   const live = ok(await call(CTL, admin, 'GET', CONFIG), 'config').config;
-  ok(await call(CTL, admin, 'PUT', CONFIG + '/draft', { content: { ...before.content, hooks: [tool({ id: 'draft', tool: 'check_block' })] }, base_version: live.version }), 'draft');
+  ok(await call(CTL, admin, 'PUT', CONFIG + '/draft', { content: { ...before.content, hooks: [tool({ id: 'draft', tool: 'check_block' }), answers({ id: 'draft-answer', tool: 'check_block' })] }, base_version: live.version }), 'draft');
   t = await calling(admin, { metadata: { configDraft: true } }, say('hello'));
   check(t.hooks.some(h => h.binding === 'draft' && h.decision === 'block'), "a draft's check runs in the test chat", JSON.stringify(t.hooks) + t.answer);
+  check(t.hooks.some(h => h.binding === 'draft-answer') && t.answer.includes(BLOCKED), 'and its check on the answer', JSON.stringify(t.hooks) + t.answer);
   t = await calling(member, {}, say('hello'));
-  check(!t.hooks.some(h => h.binding === 'draft'), "and not in anyone else's conversation", JSON.stringify(t.hooks));
+  check(!t.hooks.some(h => h.binding.startsWith('draft')), "and not in anyone else's conversation", JSON.stringify(t.hooks));
   ok(await call(CTL, admin, 'DELETE', CONFIG + '/draft'), 'discard the draft');
 
-  // 5. A teammate has its own: its draft blocks work_brief, which its agent's published checks don't.
+  // 6. A teammate has its own: its draft blocks work_brief, which its agent's published checks don't.
   const memberId = ok(await call(AUTH, member, 'GET', '/v1/me'), 'me').user_id, title = 'Hooks ' + tag;
   const account = ok(await call(AUTH, admin, 'POST', `/v1/tenants/${TENANT}/agent-accounts`, { display_name: title, manager_user_id: memberId }), 'agent account').user_id;
   cleanup.unshift(async () => ok(await call(AUTH, admin, 'PATCH', `/v1/tenants/${TENANT}/members/${account}`, { status: 'inactive' }), 'account off'));
-  const own = [{ id: 'own', on: 'before_tool_call', connector: server.id, tool: 'check_block', match: ['collab:work_brief'], onFailure: 'block' }];
+  const own = [{ id: 'own', on: 'before_tool_call', connector: server.id, tool: 'check_block', match: ['collab:work_brief'], onFailure: 'block' }, answers({ id: 'own-answer', tool: 'check_block', hold: true, inCalls: false })];
   const mate = ok(await call(CTL, admin, 'POST', '/v1/admin/teammates', { account, agent: 'ti', title, description: 'Tries hooks.', content: { hooks: own } }), 'teammate');
   cleanup.unshift(async () => ok(await call(CTL, admin, 'PATCH', `/v1/admin/teammates/${mate.id}`, { state: 'removed' }), 'teammate off'));
   const auto = ok(await call(AUTO, admin, 'POST', '/v1/admin/automations', { principal: account, name: title, agent: 'ti', trigger: 'event', target: 'session_per_ref', notify_user: memberId, event_kinds: ['work.offered'], instruction: 'Call work_brief on the item, its ref from the event. Then say what it answered.' }), 'automation');
@@ -173,11 +209,13 @@ try {
   const task = ok(await call(COLLAB, admin, 'POST', '/v1/work-items', { title: `HOOK-${tag}` }), 'task');
   await sleep(12000);
   const run = ok(await call(AUTO, admin, 'POST', `/v1/admin/automations/${auto.id}/test`, { ref: `collab:work_item:${task.id}` }), 'test run').session_id;
-  let said = '';
-  for (const end = Date.now() + 240000; Date.now() < end && !said.includes(BLOCKED); await sleep(5000)) said = JSON.stringify((await rpc(admin, 'session.messages', {}, run)).result ?? {});
-  check(said.includes(BLOCKED), "a teammate's own check stops its call", said);
+  let said = [];
+  const last = () => said.find(m => m.source === 'hook:own-answer');
+  for (const end = Date.now() + 240000; Date.now() < end && !last(); await sleep(5000)) said = (await rpc(admin, 'session.messages', {}, run)).result?.messages ?? [];
+  check(said.some(m => m.role === 'tool' && JSON.stringify(m).includes(BLOCKED)), "a teammate's own check stops its call", JSON.stringify(said));
+  check(last()?.text.includes(BLOCKED), 'and its own check replaces its answer', JSON.stringify(said));
 
-  // 6. Control keeps what a published check uses, and turning the server off always works.
+  // 7. Control keeps what a published check uses, and turning the server off always works.
   r = await server.publish(['check_message']);
   check(r.status === 422 && JSON.stringify(r.body).includes('check_call') && JSON.stringify(r.body).includes(title), 'publishing without a tool in use is refused, naming the teammate too', JSON.stringify(r.body));
   await bind([tool()]);

@@ -1414,7 +1414,12 @@ impl AgentStore {
                     .clone()
                     .unwrap_or_else(|| w.command_id.clone());
                 let stop = if cancelled { "aborted" } else { "stop" };
-                let end = json!({"type":"message.end","turnId":w.turn_id,"messageId":message_id,"text":text,"stopReason":stop,"utf16Length":text.encode_utf16().count()});
+                let mut end = json!({"type":"message.end","turnId":w.turn_id,"messageId":message_id,"text":text,"stopReason":stop,"utf16Length":text.encode_utf16().count()});
+                // An answer a tenant's check wrote says so, as a reply without the model does.
+                let last = completion.messages.last().filter(|m| m.role == "assistant");
+                if let Some(source) = last.and_then(|m| m.source.as_ref()) {
+                    end["source"] = json!(source);
+                }
                 event(&mut tx, &mut out, &w.scope, &w.session_id, end).await?;
                 if let Some(error) = &completion.error {
                     let code = completion.code.as_ref().unwrap_or(error);

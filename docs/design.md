@@ -105,7 +105,7 @@ session.create ─► plugin.session_created × n
 session.prompt ─► limits ─► plugin.before_prompt × n ─► tenant's before_prompt ─┬─ reply ──► write user + assistant messages (no model)
                                                                                 ├─ reject ─► 422
                                                                                 └─ input', tools ─► preload ─► admit
-   generation: before_model_request ─► model ─► after_model_response ─► on_final_answer (may continue)
+   generation: before_model_request ─► model ─► after_model_response ─► on_final_answer ─► tenant's on_final_answer (may continue or replace)
    tool call:  before_tool_call ─► tenant's before_tool_call ─► execute ─► after_tool_call
    settled, or replied ─► plugin.after_run × n
 events ─► event mapper ─► plugin.map_event × n ─► SSE

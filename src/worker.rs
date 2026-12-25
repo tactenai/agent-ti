@@ -226,7 +226,18 @@ struct Journal {
     memory_off: bool,
     /// A simulated run, which a tenant's checks are told.
     test: bool,
+    /// A child's run, whose answer goes to its parent.
+    child: bool,
+    /// A voice call, where only some of a tenant's checks run.
+    in_call: bool,
+    /// The person sees nothing the model writes before the tenant's checks passed it.
+    hold: bool,
+    /// The run's answers so far, and how many a tenant's check sent back.
+    answers: AtomicUsize,
+    revisions: AtomicUsize,
 }
+/// How often a tenant's checks may send a turn's answer back.
+const REVISIONS: usize = 2;
 /// The current model message: its ID, and the text streamed of it so far.
 #[derive(Default)]
 struct Streamed {
@@ -257,6 +268,9 @@ impl LiveText<'_> {
 impl adapters::DeltaSink for LiveText<'_> {
     fn text(&mut self, text: &str) {
         self.first_token();
+        if self.journal.hold {
+            return;
+        }
         let w = &self.journal.work;
         let payload = json!({"type":"text.delta","turnId":w.turn_id,"messageId":self.message_id,"generationId":format!("{}:{}",w.command_id,w.attempt),"offset":self.offset,"text":text});
         self.offset += text.encode_utf16().count();
@@ -265,7 +279,7 @@ impl adapters::DeltaSink for LiveText<'_> {
     }
     fn thinking(&mut self, text: &str) {
         self.first_token();
-        if self.thinking {
+        if self.thinking && !self.journal.hold {
             let w = &self.journal.work;
             self.journal.agent.hub.delta(
                 &w.session_id,
@@ -414,7 +428,8 @@ impl ModelPort for Journal {
                 serde_json::to_value(&reply).map_err(|_| ExecutionError::InvalidResponse)?;
             // Text before tool calls ends its own message; the final one ends with the run.
             let text = &reply.message.content;
-            let end = (!reply.message.tool_calls.is_empty() && !text.is_empty()).then(|| {
+            let said = !reply.message.tool_calls.is_empty() && !text.is_empty();
+            let end = (said && !self.holds()).then(|| {
                 json!({"type":"message.end","turnId":self.work.turn_id,"messageId":message_id,"text":text,"stopReason":"toolUse","utf16Length":text.encode_utf16().count()})
             });
             self.agent
@@ -501,16 +516,7 @@ impl Journal {
         if config.hooks == crate::tenant_hooks::Bindings::Unknown {
             return Some(crate::tenant_hooks::UNKNOWN.into());
         }
-        let hooks = crate::tenant_hooks::Hooks {
-            host: &self.host,
-            agent: &self.agent,
-            config,
-            scope: &self.work.scope,
-            session_id: &self.work.session_id,
-            turn_id: &self.work.turn_id,
-            traceparent: self.work.traceparent.as_deref(),
-            test: self.test,
-        };
+        let hooks = self.hooks(config);
         let name = format!("{owner}:{}", tool.mcp_name);
         match hooks.tool_call(step, &name, &call.arguments).await {
             crate::tenant_hooks::ToolVerdict::Stop(reason) => Some(reason),
@@ -521,6 +527,99 @@ impl Journal {
                 self.platform_checks(call).await
             }
         }
+    }
+    fn hooks<'a>(
+        &'a self,
+        config: &'a crate::tenant_config::TenantConfig,
+    ) -> crate::tenant_hooks::Hooks<'a> {
+        crate::tenant_hooks::Hooks {
+            host: &self.host,
+            agent: &self.agent,
+            config,
+            scope: &self.work.scope,
+            session_id: &self.work.session_id,
+            turn_id: &self.work.turn_id,
+            traceparent: self.work.traceparent.as_deref(),
+            test: self.test,
+        }
+    }
+    /// The plugins' `on_final_answer`, in order: a correction for the model, if one has it.
+    async fn platform_answer(&self, answer: &Message) -> Result<Option<String>, ExecutionError> {
+        for plugin in &self.agent.plugins {
+            let ctx = Memo {
+                journal: self,
+                plugin: plugin.name(),
+            };
+            match crate::plugins::within(
+                self.hook_limit(),
+                "on_final_answer",
+                plugin.on_final_answer(answer, &ctx),
+            )
+            .await
+            {
+                Ok(None) => {}
+                Ok(correction) => return Ok(correction),
+                Err(e) => {
+                    tracing::error!(agent = %self.agent.name, plugin = plugin.name(), error = %e, "on_final_answer failed");
+                    return Err(ExecutionError::Denied);
+                }
+            }
+        }
+        Ok(None)
+    }
+    /// The platform's checks and the tenant's on one answer, and whether a tenant's sent it back.
+    async fn judge(
+        &self,
+        step: &str,
+        answer: &Message,
+        tenant: Option<&crate::tenant_config::TenantConfig>,
+        last: bool,
+    ) -> Result<(FinalAnswer, bool), ExecutionError> {
+        use crate::tenant_hooks::{Answer, AnswerVerdict};
+        if let Some(correction) = self.platform_answer(answer).await? {
+            return Ok((FinalAnswer::Continue { correction }, false));
+        }
+        let Some(config) = tenant else {
+            return Ok((FinalAnswer::Keep, false));
+        };
+        let left = REVISIONS.saturating_sub(self.revisions.load(Ordering::SeqCst));
+        let verdict = self
+            .hooks(config)
+            .answer(Answer {
+                step,
+                text: &answer.content,
+                shown: !self.hold,
+                revisions_left: if last { 0 } else { left },
+                in_call: self.in_call,
+            })
+            .await;
+        Ok(match verdict {
+            AnswerVerdict::Keep => (FinalAnswer::Keep, false),
+            AnswerVerdict::Revise(correction) => (FinalAnswer::Continue { correction }, true),
+            AnswerVerdict::Unchecked { text, source } => {
+                (FinalAnswer::Replace { text, source }, false)
+            }
+            // What a tenant wrote can't undo a platform rule, so the platform looks again.
+            AnswerVerdict::Replace { text, source } => {
+                match self
+                    .platform_answer(&Message::text("assistant", &text))
+                    .await?
+                {
+                    Some(correction) => (FinalAnswer::Continue { correction }, false),
+                    None => (FinalAnswer::Replace { text, source }, false),
+                }
+            }
+        })
+    }
+    /// Shows an answer that was held, whole.
+    fn release(&self, text: &str) {
+        let w = &self.work;
+        let message_id = {
+            let mut streamed = self.streamed.lock().unwrap();
+            streamed.text = text.to_owned();
+            streamed.message_id.clone()
+        };
+        self.agent.hub.delta(&w.session_id, json!({"type":"text.delta","turnId":w.turn_id,"messageId":message_id,"generationId":format!("{}:{}",w.command_id,w.attempt),"offset":0,"text":text}));
     }
     /// Runs a tool of the catalog: a plugin's, a tenant connector's or an MCP server's.
     async fn call_entry(&self, step: &str, tool: &ToolEntry, arguments: Value) -> ToolOutcome {
@@ -1018,30 +1117,90 @@ impl ExecutionHooks for Journal {
     fn on_final_answer<'a>(
         &'a self,
         answer: &'a Message,
-    ) -> BoxFuture<'a, Result<Option<String>, ExecutionError>> {
+        last: bool,
+    ) -> BoxFuture<'a, Result<FinalAnswer, ExecutionError>> {
         Box::pin(async move {
-            for plugin in &self.agent.plugins {
-                let ctx = Memo {
-                    journal: self,
-                    plugin: plugin.name(),
-                };
-                match crate::plugins::within(
-                    self.hook_limit(),
-                    "on_final_answer",
-                    plugin.on_final_answer(answer, &ctx),
-                )
-                .await
-                {
-                    Ok(Some(continuation)) => return Ok(Some(continuation)),
-                    Err(e) => {
-                        tracing::error!(agent = %self.agent.name, plugin = plugin.name(), error = %e, "on_final_answer failed");
-                        return Err(ExecutionError::Denied);
+            let step = format!(
+                "{}answer:{}",
+                self.prefix,
+                self.answers.fetch_add(1, Ordering::SeqCst)
+            );
+            // A child answers its parent, whose own answer is checked.
+            let tenant = crate::tenant_hooks::config_of(&self.agent, &self.config)
+                .filter(|c| !self.child && c.hooks.on_answers(self.in_call).is_some());
+            let op = Operation {
+                id: step.clone(),
+                kind: "answer".into(),
+                input: json!({ "answer": answer.content }),
+                unsafe_effect: false,
+                event: None,
+            };
+            // Journaled, so a run that starts again follows what was decided. An answer nobody
+            // but the platform's checks looks at, and which passes, needs no step.
+            let mut known = match tenant {
+                Some(_) => Some(
+                    self.agent
+                        .store
+                        .prepare(&self.work, op.clone())
+                        .await
+                        .map_err(error)?,
+                ),
+                None => None,
+            };
+            let mut judged = None;
+            if !matches!(known, Some(Prepared::Recorded(_))) {
+                let verdict = self.judge(&step, answer, tenant, last).await?;
+                if tenant.is_none() {
+                    if verdict.0 == FinalAnswer::Keep {
+                        return Ok(FinalAnswer::Keep);
                     }
-                    _ => {}
+                    known = Some(
+                        self.agent
+                            .store
+                            .prepare(&self.work, op)
+                            .await
+                            .map_err(error)?,
+                    );
+                }
+                judged = Some(verdict);
+            }
+            let (verdict, revised) = match (known, judged) {
+                (Some(Prepared::Recorded(value)), _) => {
+                    serde_json::from_value(value).map_err(|_| ExecutionError::InvalidResponse)?
+                }
+                (_, Some(verdict)) => {
+                    let value = serde_json::to_value(&verdict)
+                        .map_err(|_| ExecutionError::InvalidResponse)?;
+                    let withdrawn = matches!(verdict.0, FinalAnswer::Continue { .. }) && !self.hold;
+                    let end = withdrawn.then(|| {
+                        let mut streamed = self.streamed.lock().unwrap();
+                        streamed.text.clear();
+                        json!({"type":"message.end","turnId":self.work.turn_id,"messageId":streamed.message_id,"text":"","stopReason":"withdrawn","utf16Length":0})
+                    });
+                    self.agent
+                        .store
+                        .record(&self.work, &step, value, end)
+                        .await
+                        .map_err(error)?;
+                    verdict
+                }
+                _ => return Err(ExecutionError::InvalidResponse),
+            };
+            if revised {
+                self.revisions.fetch_add(1, Ordering::SeqCst);
+            }
+            if self.holds() {
+                match &verdict {
+                    FinalAnswer::Keep => self.release(&answer.content),
+                    FinalAnswer::Replace { text, .. } => self.release(text),
+                    FinalAnswer::Continue { .. } => {}
                 }
             }
-            Ok(None)
+            Ok(verdict)
         })
+    }
+    fn holds(&self) -> bool {
+        self.hold && !self.child
     }
     fn post_tools(&self) -> BoxFuture<'_, Result<Vec<Message>, ExecutionError>> {
         Box::pin(async move {
@@ -1323,6 +1482,9 @@ async fn run(
     let budget = (model.context_window.unwrap_or(128_000) as usize)
         .saturating_mul(3)
         .min(4 * 1024 * 1024);
+    let hold = crate::tenant_hooks::config_of(&agent, &config)
+        .and_then(|c| c.hooks.on_answers(profile.speech))
+        .unwrap_or(false);
     let journal = Journal {
         host: host.clone(),
         agent: agent.clone(),
@@ -1338,6 +1500,11 @@ async fn run(
         config,
         memory_off: crate::memory::off(&stored.session.metadata),
         test: crate::simulate::is_simulated(&stored.session.metadata),
+        child: child.is_some(),
+        in_call: profile.speech,
+        hold,
+        answers: AtomicUsize::new(0),
+        revisions: AtomicUsize::new(0),
     };
     execute_with_hooks(
         &spec,

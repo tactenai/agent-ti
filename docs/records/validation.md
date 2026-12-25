@@ -502,6 +502,20 @@ From the review of agent-ti against agent-pi, two stability gaps closed:
 
 On namespace `t10`, preview images `t10/agent-ti:retry-preview` and `t10/agents:retry-preview`: with `ai-gateway-llm` scaled to 0, a turn sent `retry` events at 0, 2 and 6 s and answered at 16.6 s once it was back. Ti with `alwaysOnTools` cut from `["*"]` to collab's five core tools spent 33,336 input tokens on a seven-turn session, against 54,383 with every tool, and called the same tools. With `work_list` alone always on, preloading missed `work_create` and the model said it couldn't create tasks instead of searching, so the core set stays on.
 
+## 2026-12-25: checks on answers on the local cluster
+
+`node scripts/tenant-hooks-cluster.mjs`, extended for `on_final_answer`, against uncommitted preview images of agent-ti, ai-gateway, t10-agent-control, t10-agents, t10-console and workbench on Docker Desktop, with the real model, two agent-ti replicas on Postgres and `mcp-fixture` as the tenant's server. All 37 checks passed in 4 min 6 s: the earlier ones, and for an answer, each both as it comes and held:
+
+- allowed, replaced, blocked and sent back, with only the last answer in the conversation;
+- text the server stopped reached the client when not held, and none of it in any event when held;
+- no answer in time, set to stop (a notice, and the run completes) and set to go on (the answer stands);
+- a voice session, which runs only the held check;
+- a draft's check in its author's chat, and a teammate's own held check.
+
+The first run failed one check, an assertion in the script that didn't match control's wording; control had refused as it should.
+
+Publishing the catalog with `on_final_answer` was refused until the `ti` pool recorded `tenant_answer_hooks`. t10-quickstart's `check.sh` passed for the light stack and through the gateway with the same images, so Ti still starts with no tool gateway.
+
 ## 2026-12-25: tenant hooks on the local cluster
 
 `node scripts/tenant-hooks-cluster.mjs` against uncommitted preview images of agent-ti, ai-gateway, t10-agent-control, t10-agents, t10-console and workbench on Docker Desktop, with the real model, two agent-ti replicas on Postgres and the cluster's `mcp-fixture` as the tenant's server. The last run passed all 19 checks in 3 min 20 s: a call allowed, blocked, changed and unanswered with both failure choices; a voice session; a message allowed, refused, answered and unanswered; a draft's check in its author's chat only; a teammate's own check; a publish that would break a check refused; and the connector turned off.

@@ -54,7 +54,7 @@ A name defined twice is an error there, and a name in `agent.json` that nothing 
 | `before_prompt` | Each input, before admission | `input` rewrite, `activate_tools`, `reply` without the model, `reject` (422) |
 | `before_model_request` | Each model request | Messages for this request only; not stored |
 | `after_model_response` | Each model response | Observe |
-| `on_final_answer` | A final answer | A correction to send back to the model instead of ending. Only `maxToolRounds` limits how often, and the run fails there |
+| `on_final_answer` | A final answer, or the text of a turn that ends on a tool | A correction to send back to the model instead of ending. The turn keeps neither the answer nor the correction, and clients get `message.end` with `stopReason: "withdrawn"`. Only `maxToolRounds` limits how often, and the run fails there |
 | `before_tool_call` / `after_tool_call` | Around each tool | Block, rewrite arguments, redact results. Arguments are validated again after a rewrite |
 | `after_run` | A submission settled | Audit, analytics; never delays the answer |
 | `map_event` | Each client event, before it is stored | Change, split or drop events; can't change event IDs, order or terminal events |

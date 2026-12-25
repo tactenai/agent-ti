@@ -183,7 +183,10 @@ impl Live {
             Some("tool.started" | "run.finished") => self.flush_speech(),
             Some("message.end") => {
                 let speech = self.speech.as_mut().unwrap();
-                if matches!(payload["stopReason"].as_str(), Some("aborted" | "error")) {
+                if matches!(
+                    payload["stopReason"].as_str(),
+                    Some("aborted" | "error" | "withdrawn")
+                ) {
                     speech.segmenter.reset();
                     speech.message_id = None;
                     return;
