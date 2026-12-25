@@ -1,6 +1,7 @@
 use crate::control_copy::ControlCopies;
 use crate::flights::Flights;
 use crate::grants::GrantBroker;
+use agent_ti_config::{McpAuth, McpServerConfig};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -124,6 +125,22 @@ impl TenantConnectors {
 
     pub fn gateway_url(&self) -> &str {
         &self.gateway_url
+    }
+
+    /// A connector as the tool gateway serves it, called with the run's grant.
+    pub fn server(&self, name: &str, id: &str, timeout_ms: u64) -> McpServerConfig {
+        McpServerConfig {
+            name: name.to_owned(),
+            url: format!("{}/mcp/connector/{id}", self.gateway_url),
+            auth: McpAuth::Grant { token_header: None },
+            headers: Default::default(),
+            include: vec![],
+            exclude: vec![],
+            prefix: String::new(),
+            max_description_chars: MAX_DESCRIPTION,
+            call_timeout_ms: timeout_ms,
+            agent_context: false,
+        }
     }
 
     /// The tools last read for a tenant, without asking control.

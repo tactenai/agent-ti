@@ -224,7 +224,7 @@ async fn message(
         .map_err(db)?;
     Ok(())
 }
-/// The events of a plugin's answer, as for a model answer, with `source` naming the plugin.
+/// The events of an answer from a plugin or a tenant's hook, as for a model answer, with `source` naming it.
 async fn reply_events(
     tx: &mut Transaction<'_, Any>,
     out: &mut Committed,
@@ -235,7 +235,9 @@ async fn reply_events(
     reply: &Reply,
 ) -> StoreResult<()> {
     event(tx, out, s, session_id, json!({"type":"text.delta","turnId":turn_id,"messageId":command_id,"offset":0,"text":reply.text})).await?;
-    event(tx, out, s, session_id,json!({"type":"message.end","turnId":turn_id,"messageId":command_id,"text":reply.text,"stopReason":"stop","source":reply.source,"utf16Length":reply.text.encode_utf16().count()})).await
+    event(tx, out, s, session_id,json!({"type":"message.end","turnId":turn_id,"messageId":command_id,"text":reply.text,"stopReason":"stop","source":reply.source,"utf16Length":reply.text.encode_utf16().count()})).await?;
+    // The turn ends as any other: clients and t10-automations wait for this.
+    event(tx, out, s, session_id, json!({"type":"run.finished","turnId":turn_id,"runId":command_id,"status":"completed","usage":{}})).await
 }
 fn key(s: &str) -> bool {
     !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control)

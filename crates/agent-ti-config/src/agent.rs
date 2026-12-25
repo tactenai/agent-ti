@@ -65,6 +65,8 @@ pub struct TenantSkillsConfig {
 pub struct TenantConfigSettings {
     pub url: String,
     pub keep_tools: Vec<String>,
+    /// The agent runs a tenant's own checks (`docs/tenant-hooks.md`).
+    pub hooks: bool,
 }
 
 /// Where and how this agent ships its sessions to t10-sessions, and reads its lifecycle feed.
@@ -957,7 +959,7 @@ pub fn load_agent(
     let tenant_config = r.optional_object(
         top.get("tenantConfig"),
         "tenantConfig",
-        &["url", "keepTools"],
+        &["url", "keepTools", "hooks"],
     )?;
     let tenant_config_url = r.optional_string(tenant_config.get("url"), "tenantConfig.url")?;
     let tenant_config_cfg = match tenant_config_url {
@@ -978,7 +980,24 @@ pub fn load_agent(
                     );
                 }
             }
-            Some(TenantConfigSettings { url, keep_tools })
+            let hooks = match tenant_config.get("hooks") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(on)) => *on,
+                Some(Value::String(s)) if s == "true" => true,
+                Some(Value::String(s)) if s == "false" || s.is_empty() => false,
+                Some(_) => return r.fail("tenantConfig.hooks", "must be true or false"),
+            };
+            if hooks && tenant_connectors_cfg.is_none() {
+                return r.fail(
+                    "tenantConfig.hooks",
+                    "needs tenantConnectors, which hooks are called through",
+                );
+            }
+            Some(TenantConfigSettings {
+                url,
+                keep_tools,
+                hooks,
+            })
         }
         _ => None,
     };

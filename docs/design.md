@@ -97,17 +97,17 @@ agent-pi splits the harness from apps: `packages/agent-pi` holds only technical 
 - An **agent** is a directory with `agent.json`, prompts, skills and content, in agent-pi's format, read through a config source: the local filesystem or a remote config API (see [configuration.md](configuration.md#config-sources)). An agent that needs only config runs on the shared binary.
 - **Plugins** are Rust code compiled into the binary and chosen by name in `agent.json`, as agent-pi's `pluginCatalog` does. A config can't name a file or library to load. A product with plugins of its own builds its own binary from the runtime crates and its plugin crate, the way an agent-pi app calls `runAgent({ plugins })`.
 
-The hook points are agent-pi's, one for one; [plugins.md](plugins.md) has the Rust shape and replay rules.
+The hook points are agent-pi's; [plugins.md](plugins.md) has the Rust shape and replay rules. A tenant's own checks run beside them, on its server: [tenant-hooks.md](tenant-hooks.md).
 
 ```
 request ─► authenticator ─► plugin.authenticate × n
 session.create ─► plugin.session_created × n
-session.prompt ─► limits ─► plugin.before_prompt × n ─┬─ reply ──► write user + assistant messages (no model) ─┐
-                                                      ├─ reject ─► 422                                       │
-                                                      └─ input', tools ─► preload ─► admit                   │
-   generation: before_model_request ─► model ─► after_model_response ─► on_final_answer (may continue)       │
-   tool call:  before_tool_call ─► execute ─► after_tool_call                                                │
-   settled ─► plugin.after_run × n ◄──────────────────────────────────────────────────────────────────────────┘
+session.prompt ─► limits ─► plugin.before_prompt × n ─► tenant's before_prompt ─┬─ reply ──► write user + assistant messages (no model)
+                                                                                ├─ reject ─► 422
+                                                                                └─ input', tools ─► preload ─► admit
+   generation: before_model_request ─► model ─► after_model_response ─► on_final_answer (may continue)
+   tool call:  before_tool_call ─► tenant's before_tool_call ─► execute ─► after_tool_call
+   settled, or replied ─► plugin.after_run × n
 events ─► event mapper ─► plugin.map_event × n ─► SSE
 ```
 
@@ -117,7 +117,7 @@ events ─► event mapper ─► plugin.map_event × n ─► SSE
 
 **A message that can't be stored fails alone.** When the database refuses a write's own data (a check, or a value it can't hold), the store answers `Invalid`, not `Unavailable`: the worker marks that command `failed` with a line its session shows, and goes on. Only a store that can't be reached stops the agent admitting work.
 
-**Answering without the model**, copied from agent-pi: a plugin's reply is stored as a user message and an assistant message with `source` naming the plugin and zero usage, so the next model request sees the exchange. Clients receive it the same way as a model answer (`text.delta`, `speech`, `message.end` with `source`). When the session is idle the pair is committed at once. When it's busy, it waits in the session's inbox and is placed at the next turn boundary, never inside a tool round.
+**Answering without the model**, copied from agent-pi: a plugin's reply is stored as a user message and an assistant message with `source` naming the plugin and zero usage, so the next model request sees the exchange. Clients receive it the same way as a model answer (`text.delta`, `speech`, `message.end` with `source`, then `run.finished`). When the session is idle the pair is committed at once. When it's busy, it waits in the session's inbox and is placed at the next turn boundary, never inside a tool round.
 
 ## R6: authentication
 
@@ -225,4 +225,4 @@ Also decided that day: all configuration is read through one config-source abstr
 These ideas from the first version are kept as options. None of them shapes the current design:
 
 - **Versioned agent publication:** digest-pinned agent revisions published through an API, with sessions pinned to a revision. Useful if agents are ever edited online; agent-pi's model (files in the image, a rollout to change them, tenant changes through agent-control) is enough today.
-- **Wasm plugins** for tenant-supplied code.
+- **Wasm plugins** for tenant-supplied code. A tenant's own logic runs on its server today, as [tenant hooks](tenant-hooks.md).

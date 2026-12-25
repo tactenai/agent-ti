@@ -176,6 +176,14 @@ fn meta_tools() -> Vec<ToolEntry> {
 }
 impl Agent {
     pub async fn load(host: &HostConfig, snapshot: Snapshot) -> Result<Self, String> {
+        Self::load_with(host, snapshot, &plugins::PluginCatalog::builtin()).await
+    }
+    /// `load`, with the plugins a product's own binary adds.
+    pub async fn load_with(
+        host: &HostConfig,
+        snapshot: Snapshot,
+        catalog: &plugins::PluginCatalog,
+    ) -> Result<Self, String> {
         let config = load_agent(&snapshot, &process_env).map_err(|e| e.to_string())?;
         let name = config.agent.clone();
         if host.auth.platform_only {
@@ -202,7 +210,7 @@ impl Agent {
         }
         let mut loaded: Vec<Arc<dyn Plugin>> = Vec::new();
         for (index, p) in config.plugins.iter().enumerate() {
-            let factory = plugins::catalog(&p.name).ok_or_else(|| {
+            let factory = catalog.get(&p.name).ok_or_else(|| {
                 format!("{name}: plugins[{index}] names unknown plugin {:?}", p.name)
             })?;
             let plugin = factory(&p.options, &snapshot)
@@ -293,7 +301,7 @@ impl Agent {
                     validator,
                     handler: Some(tool.handler),
                     connector: None,
-                    owner: None,
+                    owner: Some(plugin.name().to_owned()),
                 });
             }
         }
@@ -865,9 +873,10 @@ impl Agent {
             }
         }
         for tool in catalog.plugin_tools.as_ref() {
+            let owner = tool.owner.as_deref().unwrap_or_default();
             let is_match = patterns
                 .iter()
-                .any(|p| crate::catalog::pattern_matches(p, "", &tool.mcp_name, &tool.name));
+                .any(|p| crate::catalog::pattern_matches(p, owner, &tool.mcp_name, &tool.name));
             if is_match && !matched.contains(&tool.name) {
                 matched.push(tool.name.clone());
             }
@@ -889,7 +898,13 @@ impl Agent {
     /// The tool a context variable names (`owner:tool`), if it's on a server that takes the
     /// caller's grant, the only kind a read-only grant can limit: a listed MCP server or one of the
     /// tenant's connectors. Returns the server to call and the tool's name there.
-    pub fn grant_tool(&self, pattern: &str, tenant: &str) -> Option<(McpServerConfig, String)> {
+    /// A tool bound as a tenant's hook isn't one.
+    pub fn grant_tool(
+        &self,
+        pattern: &str,
+        tenant: &str,
+        config: Option<&TenantConfig>,
+    ) -> Option<(McpServerConfig, String)> {
         {
             let catalog = self.catalog.read().unwrap();
             for (index, (listing, _)) in catalog.servers.iter().enumerate() {
@@ -913,22 +928,10 @@ impl Agent {
             .tools
             .iter()
             .find(|t| crate::catalog::pattern_matches(pattern, &t.server, &t.mcp_name, &t.name))?;
-        let server = McpServerConfig {
-            name: tool.server.clone(),
-            url: format!(
-                "{}/mcp/connector/{}",
-                tc.gateway_url().trim_end_matches('/'),
-                tool.connector_id
-            ),
-            auth: McpAuth::Grant { token_header: None },
-            headers: std::collections::BTreeMap::new(),
-            include: vec![],
-            exclude: vec![],
-            prefix: String::new(),
-            max_description_chars: 1000,
-            call_timeout_ms: 10_000,
-            agent_context: false,
-        };
+        if config.is_some_and(|c| c.hooks.binds(&tool.connector_id, &tool.mcp_name)) {
+            return None;
+        }
+        let server = tc.server(&tool.server, &tool.connector_id, 10_000);
         Some((server, tool.mcp_name.clone()))
     }
 
@@ -1027,10 +1030,10 @@ impl Agent {
             for t in catalog.plugin_tools.as_ref() {
                 tools.push(crate::catalog::CatalogTool {
                     name: t.name.clone(),
-                    server: String::new(),
+                    server: t.owner.clone().unwrap_or_default(),
                     mcp_name: t.mcp_name.clone(),
                     description: t.description.clone(),
-                    owner: None,
+                    owner: t.owner.clone(),
                 });
             }
         }
@@ -1064,6 +1067,19 @@ impl Agent {
                 && allowed(profile, &t.server, &t.mcp_name, &t.name)
                 && config.is_none_or(|c| c.allows(t.owner.as_deref(), &t.mcp_name))
         });
+        // Nor is a tool bound as a tenant's hook.
+        if let (Some(config), Some(tc)) = (config, &self.tenant_connectors)
+            && !config.hooks.known().is_empty()
+        {
+            let platform_names = self.platform_tool_names();
+            let connectors = tc.for_tenant(Some(tenant), &platform_names).await;
+            tools.retain(|t| {
+                !connectors
+                    .tools
+                    .iter()
+                    .any(|c| c.name == t.name && config.hooks.binds(&c.connector_id, &c.mcp_name))
+            });
+        }
         tools
     }
 
@@ -1232,10 +1248,16 @@ impl Agent {
                     let server = match (self.config.mcp_servers.get(t.server), &t.connector) {
                         (Some(server), _) => server.name.as_str(),
                         (None, Some(connector)) => connector.connector_name.as_str(),
-                        (None, None) => "",
+                        // A plugin's tool, or the harness's own.
+                        (None, None) => t.owner.as_deref().unwrap_or_default(),
                     };
                     if !allowed(profile, server, &t.mcp_name, &t.name)
-                        || config.is_some_and(|c| !c.allows(t.owner.as_deref(), &t.mcp_name))
+                        || config.is_some_and(|c| {
+                            !c.allows(t.owner.as_deref(), &t.mcp_name)
+                                || t.connector
+                                    .as_ref()
+                                    .is_some_and(|k| c.hooks.binds(&k.connector_id, &t.mcp_name))
+                        })
                     {
                         break;
                     }
@@ -1453,7 +1475,11 @@ impl std::ops::Deref for OfferedTool {
 }
 
 /// Loads every agent the host file names, through its config source.
-pub async fn load_all(host: &HostConfig, client: &reqwest::Client) -> Result<Vec<Agent>, String> {
+pub async fn load_all(
+    host: &HostConfig,
+    client: &reqwest::Client,
+    plugins: &plugins::PluginCatalog,
+) -> Result<Vec<Agent>, String> {
     let mut sources: BTreeMap<String, Box<dyn ConfigSource>> = BTreeMap::new();
     sources.insert("file".into(), Box::new(FileSource));
     for (name, config) in &host.sources {
@@ -1473,7 +1499,7 @@ pub async fn load_all(host: &HostConfig, client: &reqwest::Client) -> Result<Vec
             AgentLocation::Remote { source, name } => sources[source].load(name).await,
         }
         .map_err(|e| format!("{location}: {e}"))?;
-        let agent = Agent::load(host, snapshot)
+        let agent = Agent::load_with(host, snapshot, plugins)
             .await
             .map_err(|e| format!("{location}: {e}"))?;
         if agents.iter().any(|a| a.name == agent.name) {

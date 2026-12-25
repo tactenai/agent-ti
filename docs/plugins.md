@@ -12,7 +12,7 @@ Status: revised 2026-11-05. The hook list is agent-pi's ([`plugins/types.ts`](..
 
 ## Shape
 
-A plugin is a Rust type implementing `Plugin`. Every member has a default that does nothing, as every member of an agent-pi plugin is optional. Plugins are compiled into the binary and registered in a catalog by name; `agent.json` chooses them with `{ "use": "<name>", "options": {...} }`, and hooks run in that order.
+A plugin is a Rust type implementing `Plugin`. Every member has a default that does nothing, as every member of an agent-pi plugin is optional. Plugins are compiled into the binary and registered by name in a `PluginCatalog`; `agent.json` chooses them with `{ "use": "<name>", "options": {...} }`, and hooks run in that order.
 
 ```rust
 /// Builds a plugin from its `options`, reading any file it needs from the agent's snapshot.
@@ -22,16 +22,23 @@ pub type Factory = fn(&Value, &Snapshot) -> Result<Arc<dyn Plugin>, String>;
 pub trait Plugin: Send + Sync {
     fn name(&self) -> &str;
     fn version(&self) -> &str { env!("CARGO_PKG_VERSION") }
-    fn setup(&self, host: &Host) -> BoxFuture<'_, Result<(), String>> { ready(Ok(())) }
-    fn instructions(&self, ctx: &SectionContext) -> Vec<Section> { vec![] }
-    fn tools(&self) -> Vec<Tool> { vec![] }
-    fn before_prompt(&self, turn: &Turn) -> BoxFuture<'_, Result<Option<PromptDecision>, PluginError>> { ready(Ok(None)) }
-    // authenticate, session_created, session_closed, before_model_request, after_model_response,
-    // on_final_answer, before_tool_call, after_tool_call, after_run, map_event, rpc, dispose: same pattern
+    fn tools(&self) -> Vec<PluginTool> { vec![] }
+    // setup, dispose, instructions, authenticate, session_created, session_closed, before_prompt,
+    // before_model_request, after_model_response, on_final_answer, before_tool_call,
+    // after_tool_call, after_run, map_event, rpc: same pattern
 }
 ```
 
-The exact signatures are settled while porting; the members and their meaning aren't. `crates/agent-ti-plugin-sdk` has the members built so far.
+`crates/agent-ti-plugin-sdk` has the exact signatures.
+
+A product with plugins of its own builds its own binary, and starts the host with them beside the built-in ones (`audit`, `clock`, `guardrails`, `shortcuts`):
+
+```rust
+let plugins = PluginCatalog::builtin().with("acme", Acme::build)?;
+agent_ti::server::start_with(host, plugins).await
+```
+
+A name defined twice is an error there, and a name in `agent.json` that nothing defines stops startup. The shipped binary runs the built-in ones alone. A tenant can't add a plugin: its own checks are [tenant hooks](tenant-hooks.md), which run on the tenant's server.
 
 ## Hooks
 
@@ -40,20 +47,25 @@ The exact signatures are settled while porting; the members and their meaning ar
 | `setup(host)` | After services are built, before listening and resuming runs | Read services and the agent's config snapshot (never the filesystem); keep a session handle for background work |
 | `dispose()` | Shutdown, reverse order | Close clients |
 | `instructions` | Every request | System prompt sections, after the configured ones and before the skill index |
-| `tools` | Like MCP tools | In-process tools under server `<plugin>`; reachable through skills, search, preload and `alwaysOnTools` |
-| `skills`, `mcp_servers` | Startup | Added to the configured ones |
+| `tools` | Like MCP tools | In-process tools owned by the plugin; see below |
 | `rpc` | `POST /agent` | Extra JSON-RPC methods, scoped to the caller's own session |
 | `authenticate` | Each request, after the credential is verified | Map roles, check entitlement, reject. Can't change tenant or user |
 | `session_created` / `session_closed` | Session lifecycle | Greet, seed state |
 | `before_prompt` | Each input, before admission | `input` rewrite, `activate_tools`, `reply` without the model, `reject` (422) |
 | `before_model_request` | Each model request | Messages for this request only; not stored |
 | `after_model_response` | Each model response | Observe |
-| `on_final_answer` | A final answer | `continue` with a correction instead of ending, at most a configured number of times |
+| `on_final_answer` | A final answer | A correction to send back to the model instead of ending. Only `maxToolRounds` limits how often, and the run fails there |
 | `before_tool_call` / `after_tool_call` | Around each tool | Block, rewrite arguments, redact results. Arguments are validated again after a rewrite |
 | `after_run` | A submission settled | Audit, analytics; never delays the answer |
 | `map_event` | Each client event, before it is stored | Change, split or drop events; can't change event IDs, order or terminal events |
 
 A rewritten `input` is what gets stored and what later turns see.
+
+## Tools
+
+A plugin's tool is named `<plugin>:<tool>`, in skills, `alwaysOnTools` and a tenant's tool list, which turns it on and off as any owned tool. Its handler gets a `ToolContext` beside the arguments: the agent, the tenant, the principal, the session, the turn, and a call ID that's the same when the call is repeated. They come from the verified run, never from the model.
+
+The call stays in the process, so the tool gateway doesn't see it: tenant policy, approvals and the gateway's audit don't apply. A tool that changes a business record belongs in an MCP server behind the gateway.
 
 ## History and state
 

@@ -3,6 +3,7 @@ use agent_ti_plugin_sdk::*;
 use regex::Regex;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::sync::{Arc, LazyLock};
 
 /// A hook's result, or an error if it takes longer than `limit`. What an error means is up to the
@@ -17,16 +18,37 @@ pub async fn within<T>(
         .unwrap_or_else(|_| Err(format!("{hook} took more than {} ms", limit.as_millis())))
 }
 
-/// The plugins compiled into this binary. A product with plugins of its own builds its own binary
-/// with a catalog that extends this one.
-pub fn catalog(name: &str) -> Option<Factory> {
-    Some(match name {
-        "audit" => |_, _| Ok(Arc::new(Audit)),
-        "clock" => Clock::build,
-        "guardrails" => |_, _| Ok(Arc::new(Guardrails)),
-        "shortcuts" => Shortcuts::build,
-        _ => return None,
-    })
+/// The plugins compiled into a binary, by the name `agent.json` uses.
+#[derive(Clone)]
+pub struct PluginCatalog(BTreeMap<String, Factory>);
+
+impl Default for PluginCatalog {
+    fn default() -> Self {
+        Self::builtin()
+    }
+}
+
+impl PluginCatalog {
+    /// agent-ti's own plugins.
+    pub fn builtin() -> Self {
+        let plugins: [(&str, Factory); 4] = [
+            ("audit", |_, _| Ok(Arc::new(Audit))),
+            ("clock", Clock::build),
+            ("guardrails", |_, _| Ok(Arc::new(Guardrails))),
+            ("shortcuts", Shortcuts::build),
+        ];
+        Self(plugins.map(|(n, f)| (n.to_owned(), f)).into())
+    }
+    /// Adds a product's own plugin, for its own binary: `server::start_with(host, catalog)`.
+    pub fn with(mut self, name: &str, factory: Factory) -> Result<Self, String> {
+        if self.0.insert(name.to_owned(), factory).is_some() {
+            return Err(format!("plugin {name} is defined twice"));
+        }
+        Ok(self)
+    }
+    pub fn get(&self, name: &str) -> Option<Factory> {
+        self.0.get(name).copied()
+    }
 }
 fn no_options(options: &Value, allowed: &[&str]) -> Result<(), String> {
     match options

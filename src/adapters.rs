@@ -1029,6 +1029,20 @@ pub async fn mcp_call(
     grant_token: Option<&str>,
     meta: Option<Value>,
 ) -> ToolOutcome {
+    match mcp_result(client, server, name, args, grant_token, meta).await {
+        Ok(result) => outcome_of(&result),
+        Err(message) => ToolOutcome::error(message),
+    }
+}
+/// `mcp_call`, answering the tool's result as the server sent it. An `isError` result is one.
+pub async fn mcp_result(
+    client: &reqwest::Client,
+    server: &McpServerConfig,
+    name: &str,
+    args: Value,
+    grant_token: Option<&str>,
+    meta: Option<Value>,
+) -> Result<Value, String> {
     let timeout = Duration::from_millis(server.call_timeout_ms);
     let mut params = json!({"name": name, "arguments": args});
     if let Some(m) = meta {
@@ -1062,12 +1076,10 @@ pub async fn mcp_call(
         result.map(|r| (r, c.current))
     }
     .await;
-    match result {
-        Err(e) => ToolOutcome::error(e.message),
-        Ok((result, current)) => match mcp_protocol::not_final(&result).filter(|_| current) {
-            Some(message) => ToolOutcome::error(message),
-            None => outcome_of(&result),
-        },
+    let (result, current) = result.map_err(|e| e.message)?;
+    match mcp_protocol::not_final(&result).filter(|_| current) {
+        Some(message) => Err(message.to_string()),
+        None => Ok(result),
     }
 }
 

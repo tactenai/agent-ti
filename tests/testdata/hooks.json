@@ -1,0 +1,31 @@
+{
+  "about": "What a tenant hook's answer leads to. Each case: the hook, the top-level arguments its binding names (empty sends all), the call's arguments or the message's text, the MCP result, and the outcome: allow, block, change (with the arguments the tool then gets), rewrite, reply, reject or failure. See hooks.md. Copy: agent-ti/tests/testdata/hooks.json.",
+  "cases": [
+    { "name": "tool: allow", "hook": "before_tool_call", "result": { "structuredContent": { "decision": "allow" } }, "outcome": { "kind": "allow" } },
+    { "name": "tool: allow as text", "hook": "before_tool_call", "result": { "content": [{ "type": "text", "text": "{\"decision\":\"allow\"}" }] }, "outcome": { "kind": "allow" } },
+    { "name": "tool: structured content wins over text", "hook": "before_tool_call", "result": { "content": [{ "type": "text", "text": "{\"decision\":\"allow\"}" }], "structuredContent": { "decision": "block", "reason": "No" } }, "outcome": { "kind": "block", "text": "No" } },
+    { "name": "tool: unknown fields are ignored", "hook": "before_tool_call", "result": { "structuredContent": { "decision": "allow", "score": 3 } }, "outcome": { "kind": "allow" } },
+    { "name": "tool: block", "hook": "before_tool_call", "result": { "structuredContent": { "decision": "block", "reason": "Refunds over 5,000 need a manager" } }, "outcome": { "kind": "block", "text": "Refunds over 5,000 need a manager" } },
+    { "name": "tool: block without a reason", "hook": "before_tool_call", "result": { "structuredContent": { "decision": "block" } }, "outcome": { "kind": "failure" } },
+    { "name": "tool: block with a blank reason", "hook": "before_tool_call", "result": { "structuredContent": { "decision": "block", "reason": "  " } }, "outcome": { "kind": "failure" } },
+    { "name": "tool: change all", "hook": "before_tool_call", "arguments": { "amount": 9, "note": "x" }, "result": { "structuredContent": { "decision": "change", "arguments": { "amount": 5 } } }, "outcome": { "kind": "change", "arguments": { "amount": 5 } } },
+    { "name": "tool: change what was sent, keep the rest", "hook": "before_tool_call", "named": ["amount"], "arguments": { "amount": 9, "note": "x" }, "result": { "structuredContent": { "decision": "change", "arguments": { "amount": 5 } } }, "outcome": { "kind": "change", "arguments": { "note": "x", "amount": 5 } } },
+    { "name": "tool: a named argument left out is removed", "hook": "before_tool_call", "named": ["amount", "currency"], "arguments": { "amount": 9, "currency": "EUR", "note": "x" }, "result": { "structuredContent": { "decision": "change", "arguments": { "amount": 9 } } }, "outcome": { "kind": "change", "arguments": { "note": "x", "amount": 9 } } },
+    { "name": "tool: changing one that isn't bound", "hook": "before_tool_call", "named": ["amount"], "arguments": { "amount": 9, "note": "x" }, "result": { "structuredContent": { "decision": "change", "arguments": { "note": "y" } } }, "outcome": { "kind": "failure" } },
+    { "name": "tool: change without arguments", "hook": "before_tool_call", "arguments": { "amount": 9 }, "result": { "structuredContent": { "decision": "change" } }, "outcome": { "kind": "failure" } },
+    { "name": "tool: change to a list", "hook": "before_tool_call", "arguments": { "amount": 9 }, "result": { "structuredContent": { "decision": "change", "arguments": [1] } }, "outcome": { "kind": "failure" } },
+    { "name": "tool: a message's decision", "hook": "before_tool_call", "result": { "structuredContent": { "decision": "reject", "reason": "No" } }, "outcome": { "kind": "failure" } },
+    { "name": "tool: no decision", "hook": "before_tool_call", "result": { "structuredContent": {} }, "outcome": { "kind": "failure" } },
+    { "name": "tool: an error result", "hook": "before_tool_call", "result": { "isError": true, "structuredContent": { "decision": "allow" } }, "outcome": { "kind": "failure" } },
+    { "name": "tool: text that isn't JSON", "hook": "before_tool_call", "result": { "content": [{ "type": "text", "text": "allow" }] }, "outcome": { "kind": "failure" } },
+    { "name": "tool: two text blocks", "hook": "before_tool_call", "result": { "content": [{ "type": "text", "text": "{\"decision\":\"allow\"}" }, { "type": "text", "text": "ok" }] }, "outcome": { "kind": "failure" } },
+    { "name": "tool: nothing", "hook": "before_tool_call", "result": {}, "outcome": { "kind": "failure" } },
+    { "name": "message: allow", "hook": "before_prompt", "text": "Hi", "result": { "structuredContent": { "decision": "allow" } }, "outcome": { "kind": "allow" } },
+    { "name": "message: rewrite", "hook": "before_prompt", "text": "Hi", "result": { "structuredContent": { "decision": "rewrite", "text": "Hello" } }, "outcome": { "kind": "rewrite", "text": "Hello" } },
+    { "name": "message: rewrite to nothing", "hook": "before_prompt", "text": "Hi", "result": { "structuredContent": { "decision": "rewrite", "text": "" } }, "outcome": { "kind": "failure" } },
+    { "name": "message: reply", "hook": "before_prompt", "text": "Hours?", "result": { "structuredContent": { "decision": "reply", "text": "Nine to five." } }, "outcome": { "kind": "reply", "text": "Nine to five." } },
+    { "name": "message: reject", "hook": "before_prompt", "text": "Salaries?", "result": { "structuredContent": { "decision": "reject", "reason": "Ask HR about salaries" } }, "outcome": { "kind": "reject", "text": "Ask HR about salaries" } },
+    { "name": "message: reject without a reason", "hook": "before_prompt", "text": "Salaries?", "result": { "structuredContent": { "decision": "reject" } }, "outcome": { "kind": "failure" } },
+    { "name": "message: a tool's decision", "hook": "before_prompt", "text": "Hi", "result": { "structuredContent": { "decision": "block", "reason": "No" } }, "outcome": { "kind": "failure" } }
+  ]
+}
