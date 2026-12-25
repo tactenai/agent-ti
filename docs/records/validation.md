@@ -516,3 +516,5 @@ The runs before it found:
 | A new teammate's run logged `memory.unavailable`: its tool list starts empty, and the catalog's `teammate_keep_tools` didn't have `memory:memory_context`, so the gateway refused it | Fixed in t10-agents' catalog and t10-deploy's `modules/ti.yaml`. Older than this change |
 
 Decisions took 3 to 11 ms with the server in the same cluster, and a server that didn't answer was given up on after its 1 second limit. A tenant's own server over the internet will be slower.
+
+With the images of release v2026.12.25.3 the script passed all 19 again. The quickstart's gateway check then found what a cluster with a tool gateway can't: Ti refused to start where `tenantConnectors.gatewayUrl` is empty, because `tenantConfig.hooks` needed connectors. It starts there now without claiming `tenant_hooks`, and release v2026.12.25.4 replaces v2026.12.25.3.

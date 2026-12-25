@@ -987,7 +987,9 @@ pub fn load_agent(
                 Some(Value::String(s)) if s == "false" || s.is_empty() => false,
                 Some(_) => return r.fail("tenantConfig.hooks", "must be true or false"),
             };
-            if hooks && tenant_connectors_cfg.is_none() {
+            // An empty gatewayUrl is a deployment with no tool gateway, which the same agent.json
+            // must start in: the agent then doesn't claim `tenant_hooks`.
+            if hooks && matches!(top.get("tenantConnectors"), None | Some(Value::Null)) {
                 return r.fail(
                     "tenantConfig.hooks",
                     "needs tenantConnectors, which hooks are called through",

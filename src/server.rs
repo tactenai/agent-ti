@@ -2219,7 +2219,7 @@ async fn manifest(host: Arc<Host>, name: Option<String>, headers: HeaderMap) -> 
     if agent.tenant_config.is_some() {
         capabilities.push("tenant_config");
     }
-    if crate::tenant_hooks::enabled(&agent) {
+    if crate::tenant_hooks::enabled(&agent) && agent.tenant_connectors.is_some() {
         capabilities.push("tenant_hooks");
     }
     let models: Vec<&String> = agent.config.models.keys().collect();

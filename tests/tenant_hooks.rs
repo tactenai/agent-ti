@@ -267,6 +267,11 @@ struct Ti {
 
 /// A running agent-ti, with `guardrails` and `acme` and hooks on.
 async fn ti() -> Ti {
+    ti_with(true).await
+}
+
+/// The same, with or without a tool gateway.
+async fn ti_with(gateway: bool) -> Ti {
     let fakes = Fakes::default();
     let app = Router::new()
         .route(
@@ -309,7 +314,7 @@ async fn ti() -> Ti {
         "plugins": [{"use": "guardrails"}, {"use": "acme"}],
         "grants": {"url": url, "clientId": "agent-ti", "clientSecret": "s", "actions": ["agent:use"], "audiences": ["agent-ti", "ai-gateway-tools"]},
         "tenantSkills": {"url": url},
-        "tenantConnectors": {"gatewayUrl": url},
+        "tenantConnectors": {"gatewayUrl": if gateway { url.as_str() } else { "" }},
         "tenantConfig": {"url": url, "hooks": true},
         "mcpServers": [{"name": "modules", "transport": "http", "prefix": "", "auth": "grant", "url": format!("{url}/mcp")}],
         "limits": {"maxInputChars": 200},
@@ -949,4 +954,30 @@ async fn a_plugins_tool_knows_its_caller_and_obeys_tool_lists() {
 fn a_plugin_defined_twice_is_refused() {
     let twice = PluginCatalog::builtin().with("clock", |_, _| Ok(Arc::new(Acme)));
     assert!(twice.err().unwrap().contains("clock"));
+}
+
+#[tokio::test]
+async fn without_a_tool_gateway_it_starts_and_a_check_goes_unanswered() {
+    let ti = ti_with(false).await;
+    let runtime = reqwest::Client::new()
+        .get(format!("{}/v1/runtime", ti.base))
+        .bearer_auth(ti.token("u1", "acme"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(runtime.contains("tenant_config"), "{runtime}");
+    assert!(!runtime.contains("tenant_hooks"), "{runtime}");
+
+    // A binding that reaches it all the same isn't ignored: it stops the call, as it says to.
+    let f = &ti.fakes;
+    f.bind(json!([on_refunds(json!({"onFailure": "block"}))]));
+    f.refund(json!({"amount": 10}));
+    let session = ti.turn().await;
+    assert!(f.made().is_empty());
+    assert!(f.tool_result().contains("check didn't answer"));
+    let records = ti.records("u1", &session).await;
+    assert_eq!(records[0]["decision"], "failure", "{records:?}");
 }

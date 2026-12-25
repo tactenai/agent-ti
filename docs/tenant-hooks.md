@@ -14,7 +14,7 @@ Built by the workspace's OpenSpec change `add-tenant-hooks` (December 2026). A t
 
 ## Turning it on
 
-`tenantConfig.hooks: true` in `agent.json`, which needs `tenantConnectors`. The agent then lists the `tenant_hooks` capability, which t10-agent-control needs before a platform admin can let tenants bind hooks.
+`tenantConfig.hooks: true` in `agent.json`, which needs `tenantConnectors`. Where its `gatewayUrl` is empty, a deployment with no tool gateway, the agent runs without claiming the capability, and a binding that reaches it all the same counts as unanswered. Otherwise the agent lists the `tenant_hooks` capability, which t10-agent-control needs before a platform admin can let tenants bind hooks.
 
 The bindings come with the tenant's configuration, so they're pinned to a turn with it, a child session uses its parent's, a teammate has its own, and a draft's run in its author's test conversation.
 
