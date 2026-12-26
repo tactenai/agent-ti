@@ -164,6 +164,8 @@ Copied from agent-pi: register every tool, send few.
 
 **Tool errors go back to the model.** An unknown tool name, arguments that fail the schema, a denied call, an MCP error or a timeout becomes a tool result with `isError: true`, as in agent-pi. The model can correct itself; the turn doesn't fail. One mistake a model repeats however often it's told is read as meant instead: a nested object or array sent as a string of JSON, where the schema takes only an object or an array (`arguments.rs`). It's unquoted before any plugin, policy or tenant check reads the call. Seen from `claude-haiku-5-5` in December 2026, through chat completions and the Messages API alike.
 
+**A module action's `request_id` is its conversation's own.** The model makes up the ID of a `<prefix>_act` call, and a module answers one it has already seen from that person with the earlier result, doing nothing. Models repeat IDs across conversations (`note-role-001`), so agent-ti sends a digest of the session and the model's ID (`arguments.rs`): a retry in the conversation still applies once, and another conversation's call never takes its answer. Plugins, tenant checks and the transcript see the ID the model wrote. Only the ontology's `_act` tools, told by name and shape, are touched.
+
 Independent tool calls in one round run in parallel, within a per-session limit, as pi-durable does.
 
 ## R7: speed and reasoning

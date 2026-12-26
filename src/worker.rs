@@ -637,7 +637,7 @@ impl Journal {
         self.agent.hub.delta(&w.session_id, json!({"type":"text.delta","turnId":w.turn_id,"messageId":message_id,"generationId":format!("{}:{}",w.command_id,w.attempt),"offset":0,"text":text}));
     }
     /// Runs a tool of the catalog: a plugin's, a tenant connector's or an MCP server's.
-    async fn call_entry(&self, step: &str, tool: &ToolEntry, arguments: Value) -> ToolOutcome {
+    async fn call_entry(&self, step: &str, tool: &ToolEntry, mut arguments: Value) -> ToolOutcome {
         if let Some(ref handler) = tool.handler {
             let w = &self.work;
             let call = json!([w.session_id, w.turn_id, step]);
@@ -691,6 +691,12 @@ impl Journal {
         } else {
             None
         };
+        crate::arguments::scope_request_id(
+            &tool.mcp_name,
+            &tool.schema,
+            &self.work.session_id,
+            &mut arguments,
+        );
         let meta = if server.agent_context {
             let mut m = json!({ "turn": self.work.turn_id });
             if let Some(ref tp) = self.work.traceparent {

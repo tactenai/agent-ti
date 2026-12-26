@@ -186,6 +186,10 @@ async fn modules(State(f): State<Fakes>, Json(body): Json<Value>) -> Response {
             json!({"type": "object", "properties": {"amount": {"type": "integer"}, "note": {"type": "string"}, "details": {"type": "object"}}, "required": ["amount"]})
         ),
         tool("customer_get", json!({"type": "object"})),
+        tool(
+            "crm_act",
+            json!({"type": "object", "properties": {"action": {"type": "string"}, "check": {"type": "boolean"}, "request_id": {"type": "string", "minLength": 8, "maxLength": 100}}})
+        ),
     ]);
     let answer = mcp(&body, tools, |params| {
         f.calls.lock().unwrap().push(params.clone());
@@ -756,6 +760,30 @@ async fn a_nested_object_the_model_quoted_is_read_as_one() {
     ti.finish("u2", &session).await;
     assert!(f.tool_result().contains("Invalid arguments"));
     assert_eq!(f.made().len(), 1, "the tool ran");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_id_is_its_conversations_own() {
+    let ti = ti().await;
+    let f = &ti.fakes;
+    let act =
+        json!({"tool": "crm_act", "args": {"action": "crm.note", "request_id": "note-role-001"}});
+    f.model(&[act.clone(), act.clone()]);
+    ti.turn().await;
+    f.model(&[act]);
+    ti.turn().await;
+    let made = f.made();
+    let ids: Vec<&str> = made
+        .iter()
+        .map(|c| c["arguments"]["request_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids.len(), 3);
+    assert_eq!(ids[0], ids[1], "a retry stays one");
+    assert_ne!(
+        ids[0], ids[2],
+        "another conversation takes the first's answer"
+    );
+    assert!(ids.iter().all(|id| (8..=100).contains(&id.len())));
 }
 
 #[tokio::test(flavor = "multi_thread")]

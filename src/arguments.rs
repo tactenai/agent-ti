@@ -2,6 +2,8 @@
 //! a tool's arguments as a string of JSON: `"params": "{\"kind\": …}"`. They do it again on every
 //! retry, so the schema's refusal never helps them. Where the schema takes only an object or an
 //! array, and the string is exactly that, there's one thing it can mean.
+//!
+//! And request IDs a model made up: see [`scope_request_id`].
 
 use serde_json::Value;
 
@@ -66,6 +68,28 @@ fn takes_only(schema: &Value, parsed: &Value) -> bool {
     }
 }
 
+/// Makes the `request_id` of a module's `<prefix>_act` call its conversation's own.
+///
+/// A module answers an ID it has seen from this person with what it did then, and does nothing. A
+/// model makes its IDs from what it's doing (`note-role-001`), so another conversation's call can
+/// carry the same one, and what the person asked for is lost while the answer says it's done.
+/// Within the conversation the same ID still becomes the same ID, so a retry stays one.
+///
+/// Only the ontology's tool is touched, told by its name and shape: elsewhere a `request_id` can
+/// be anything, such as the request t10-ops looks up.
+pub fn scope_request_id(tool: &str, schema: &Value, session_id: &str, arguments: &mut Value) {
+    let shaped = ["action", "check", "request_id"]
+        .iter()
+        .all(|name| schema["properties"].get(name).is_some());
+    if !tool.ends_with("_act") || !shaped {
+        return;
+    }
+    if let Some(Value::String(id)) = arguments.get_mut("request_id") {
+        // 71 characters, within the 100 a module takes.
+        *id = agent_ti_store::digest(&(session_id, id.as_str()));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -106,6 +130,31 @@ mod tests {
             after(json!({"drafts": "[{\"params\": \"{\\\"a\\\": 1}\"}]"})).1,
             json!({"drafts": [{"params": {"a": 1}}]})
         );
+    }
+
+    #[test]
+    fn a_request_id_is_its_conversations_own() {
+        let schema = json!({"properties": {"action": {}, "check": {}, "request_id": {}}});
+        let sent = |tool: &str, schema: &Value, session: &str, id: &str| {
+            let mut arguments = json!({"action": "memory.note", "request_id": id});
+            scope_request_id(tool, schema, session, &mut arguments);
+            arguments["request_id"].as_str().unwrap().to_owned()
+        };
+        let first = sent("memory_act", &schema, "s1", "note-role-001");
+        assert_eq!(first, sent("memory_act", &schema, "s1", "note-role-001"));
+        assert_ne!(first, sent("memory_act", &schema, "s2", "note-role-001"));
+        assert_ne!(first, sent("memory_act", &schema, "s1", "note-role-002"));
+        assert!((8..=100).contains(&first.len()));
+
+        // Not the ontology's tool: the ID means what it says.
+        let lookup = json!({"properties": {"request_id": {}, "turn_id": {}}});
+        assert_eq!(sent("ops_logs", &lookup, "s1", "req_1"), "req_1");
+        assert_eq!(sent("ops_act", &lookup, "s1", "req_1"), "req_1");
+        assert_eq!(sent("find", &schema, "s1", "req_1"), "req_1");
+
+        let mut none = json!({"action": "memory.note", "check": true});
+        scope_request_id("memory_act", &schema, "s1", &mut none);
+        assert_eq!(none, json!({"action": "memory.note", "check": true}));
     }
 
     #[test]
