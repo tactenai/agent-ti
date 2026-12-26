@@ -1191,7 +1191,7 @@ async fn rpc(host: Arc<Host>, name: Option<String>, headers: HeaderMap, body: By
             Err(e) => return storage(e),
         }
     }
-    let accepting = host.accepting.load(Ordering::SeqCst) && agent.accepting.load(Ordering::SeqCst);
+    let accepting = host.accepting.load(Ordering::SeqCst) && agent.admits();
     if !accepting && ["session.create", "session.prompt"].contains(&r.method.as_str()) {
         return fail(StatusCode::SERVICE_UNAVAILABLE, "draining");
     }
@@ -2239,7 +2239,7 @@ async fn manifest(host: Arc<Host>, name: Option<String>, headers: HeaderMap) -> 
 async fn ready(State(host): State<Arc<Host>>) -> Response {
     let mut healthy = host.accepting.load(Ordering::SeqCst);
     for agent in host.agents.values() {
-        healthy &= agent.accepting.load(Ordering::SeqCst) && agent.store.healthy().await.is_ok();
+        healthy &= agent.admits() && agent.store.healthy().await.is_ok();
         // Past the archive's backlog, placement should pick another replica; this one's
         // sessions keep running.
         if let Some(archive) = &agent.archive {

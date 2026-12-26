@@ -502,6 +502,18 @@ From the review of agent-ti against agent-pi, two stability gaps closed:
 
 On namespace `t10`, preview images `t10/agent-ti:retry-preview` and `t10/agents:retry-preview`: with `ai-gateway-llm` scaled to 0, a turn sent `retry` events at 0, 2 and 6 s and answered at 16.6 s once it was back. Ti with `alwaysOnTools` cut from `["*"]` to collab's five core tools spent 33,336 input tokens on a seven-turn session, against 54,383 with every tool, and called the same tools. With `work_list` alone always on, preloading missed `work_create` and the model said it couldn't create tasks instead of searching, so the core set stays on.
 
+## 2026-12-25: a Postgres that goes away under a running replica
+
+One agent-ti process on its own throwaway Postgres container, with a fake model that takes 4 s, and the container stopped or frozen 0.7 s into a turn. Each time the replica took work again with no restart, and the next turn answered:
+
+| Outage | `/readyz` during it | Ready after Postgres was back | The turn it hit |
+|---|---|---|---|
+| Stopped, 13 s in all | no answer within 3 s | 0.3 s | Answered, one model call |
+| Stopped, 46 s in all | 503 | 1.4 s | Answered, asked the model again |
+| Frozen, 45 s | 503 | 0.2 s | Ended with no text, one model call |
+
+Before this, one failed read of the queue stopped the replica until its process was restarted, while `/healthz` kept passing: on the local cluster that also held up a rollout.
+
 ## 2026-12-25: checks on answers on the local cluster
 
 `node scripts/tenant-hooks-cluster.mjs`, extended for `on_final_answer`, against uncommitted preview images of agent-ti, ai-gateway, t10-agent-control, t10-agents, t10-console and workbench on Docker Desktop, with the real model, two agent-ti replicas on Postgres and `mcp-fixture` as the tenant's server. All 37 checks passed in 4 min 6 s: the earlier ones, and for an answer, each both as it comes and held:

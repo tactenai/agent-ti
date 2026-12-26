@@ -42,6 +42,8 @@ struct Running {
     abandoned: std::collections::HashSet<String>,
     /// Agents whose lease lapsed: nothing new starts until a heartbeat gets through again.
     fenced: std::collections::HashSet<String>,
+    /// The command being claimed: it may be this replica's in the store before it's in `tokens`.
+    claiming: Option<String>,
 }
 /// How a command counts against run limits: a foreground child's holds none (its parent's run
 /// does); a background child's counts toward process capacity and its owner's background runs.
@@ -123,6 +125,19 @@ impl Scheduler {
     }
     fn is_fenced(&self, agent: &str) -> bool {
         self.running.lock().unwrap().fenced.contains(agent)
+    }
+    fn set_claiming(&self, command: Option<&str>) {
+        self.running.lock().unwrap().claiming = command.map(str::to_owned);
+    }
+    /// The commands `agent` is running here, and the one being claimed.
+    fn live(&self, agent: &str) -> Vec<String> {
+        let r = self.running.lock().unwrap();
+        r.agents
+            .iter()
+            .filter(|(_, a)| a.as_str() == agent)
+            .map(|(c, _)| c.clone())
+            .chain(r.claiming.clone())
+            .collect()
     }
     fn is_abandoned(&self, command: &str) -> bool {
         self.running.lock().unwrap().abandoned.contains(command)
@@ -1565,6 +1580,83 @@ async fn run_compacting(
         result => result,
     }
 }
+/// How long to wait before asking a store that failed whether it takes writes again.
+const STORE_RETRY: Duration = Duration::from_secs(1);
+/// How often one command's claim or ending may fail on a store that otherwise works before the
+/// fault is taken to be the command's own, and it fails alone.
+const COMMAND_TRIES: u32 = 5;
+
+/// Stops `agent` admitting and starting work after a storage failure, and starts it again once the
+/// store takes writes. Runs in progress go on: each commits its own steps, or fails.
+fn pause(host: &Arc<Host>, agent: &Arc<Agent>) {
+    if agent.paused.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let (host, agent) = (host.clone(), agent.clone());
+    tokio::spawn(async move {
+        let since = Instant::now();
+        while host.accepting.load(Ordering::SeqCst) && agent.accepting.load(Ordering::SeqCst) {
+            tokio::time::sleep(STORE_RETRY).await;
+            match agent.store.heartbeat().await {
+                Ok(true) => {}
+                Ok(false) => {
+                    tracing::error!(agent = %agent.name, "another process took this replica's name; it stays stopped");
+                    host.scheduler.fence(&agent.name);
+                    agent.accepting.store(false, Ordering::SeqCst);
+                    return;
+                }
+                Err(_) => continue,
+            }
+            // A claim whose commit's answer was lost left a command running that nobody runs.
+            let live = host.scheduler.live(&agent.name);
+            match agent.store.requeue_orphans(&live).await {
+                Ok(requeued) => {
+                    tracing::info!(agent = %agent.name, seconds = since.elapsed().as_secs(), requeued, "the store takes writes again; this agent admits work");
+                    agent.paused.store(false, Ordering::SeqCst);
+                    host.scheduler.wake();
+                    return;
+                }
+                Err(_) => continue,
+            }
+        }
+    });
+}
+
+/// Stores how a run ended, trying again while the store is down, so an answer already made isn't
+/// lost. A run stopped meanwhile because its lease may have lapsed answers `Fenced`.
+async fn finish(
+    host: &Arc<Host>,
+    agent: &Arc<Agent>,
+    work: &Work,
+    completion: &Completion,
+) -> Result<(), StoreError> {
+    let mut tries = 0;
+    loop {
+        let e = match agent.store.finish(work, completion.clone()).await {
+            Err(e @ (StoreError::Unavailable | StoreError::QuotaExceeded)) => e,
+            done => return done,
+        };
+        tries += 1;
+        if tries >= COMMAND_TRIES {
+            return Err(e);
+        }
+        tracing::warn!(agent = %agent.name, session_id = %work.session_id, error = ?e, "storing a run's end failed; trying again");
+        if e == StoreError::Unavailable {
+            pause(host, agent);
+        }
+        // Only tries made while the store works count.
+        loop {
+            tokio::time::sleep(STORE_RETRY / 4).await;
+            if host.scheduler.is_abandoned(&work.command_id) {
+                return Err(StoreError::Fenced);
+            }
+            if !agent.paused.load(Ordering::SeqCst) {
+                break;
+            }
+        }
+    }
+}
+
 async fn process(host: Arc<Host>, agent: Arc<Agent>, work: Work, token: CancellationToken) {
     let run_started = Instant::now();
     let done = |status: &str, messages: Vec<Message>, error: Option<String>, tokens: (u64, u64)| {
@@ -1640,9 +1732,9 @@ async fn process(host: Arc<Host>, agent: Arc<Agent>, work: Work, token: Cancella
         host.scheduler.release(&agent.name, &work);
         return;
     }
-    let finished = match agent.store.finish(&work, completion.clone()).await {
+    let finished = match finish(&host, &agent, &work, &completion).await {
         // What the run made can't be stored: the run fails alone, keeping what it spent.
-        Err(StoreError::Invalid) => {
+        Err(StoreError::Invalid | StoreError::Unavailable | StoreError::QuotaExceeded) => {
             tracing::error!(agent = %agent.name, session_id = %work.session_id, "a run's messages couldn't be stored; it failed alone");
             let failed = Completion {
                 status: "failed".into(),
@@ -1651,7 +1743,7 @@ async fn process(host: Arc<Host>, agent: Arc<Agent>, work: Work, token: Cancella
                 partial: None,
                 ..completion
             };
-            agent.store.finish(&work, failed).await
+            finish(&host, &agent, &work, &failed).await
         }
         done => done,
     };
@@ -1681,8 +1773,14 @@ async fn process(host: Arc<Host>, agent: Arc<Agent>, work: Work, token: Cancella
             tracing::warn!(agent = %agent.name, session_id = %work.session_id, "run ended without writing: another replica took it over");
         }
         Err(e) => {
-            tracing::error!(agent = %agent.name, error = ?e, "terminal checkpoint failed; this agent stops admitting work");
-            agent.accepting.store(false, Ordering::SeqCst);
+            tracing::error!(agent = %agent.name, session_id = %work.session_id, error = ?e, "a run's end couldn't be stored; it's queued again");
+            // Released before a new pause, whose end then queues it as a command nobody runs.
+            while agent.paused.load(Ordering::SeqCst) && host.accepting.load(Ordering::SeqCst) {
+                tokio::time::sleep(STORE_RETRY / 4).await;
+            }
+            host.scheduler.release(&agent.name, &work);
+            pause(&host, &agent);
+            return;
         }
     }
     host.scheduler.release(&agent.name, &work);
@@ -1694,6 +1792,8 @@ async fn process(host: Arc<Host>, agent: Arc<Agent>, work: Work, token: Cancella
 pub async fn schedule(host: Arc<Host>) {
     let mut tasks = JoinSet::new();
     let limits = &host.config.limits;
+    // How often each command's claim failed, on a store that had just answered.
+    let mut failed_claims: HashMap<String, u32> = HashMap::new();
     while host.accepting.load(Ordering::SeqCst) {
         while tasks.try_join_next().is_some() {}
         let mut best: Option<(Arc<Agent>, Candidate, u64)> = None;
@@ -1702,15 +1802,14 @@ pub async fn schedule(host: Arc<Host>) {
         let full = host.scheduler.running.lock().unwrap().total >= limits.max_concurrent_runs;
         {
             for agent in host.agents.values() {
-                if !agent.accepting.load(Ordering::SeqCst) || host.scheduler.is_fenced(&agent.name)
-                {
+                if !agent.admits() || host.scheduler.is_fenced(&agent.name) {
                     continue;
                 }
                 let candidates = match agent.store.runnable(256).await {
                     Ok(c) => c,
                     Err(e) => {
-                        tracing::error!(agent = %agent.name, error = ?e, "scheduler storage failure; this agent stops admitting work");
-                        agent.accepting.store(false, Ordering::SeqCst);
+                        tracing::error!(agent = %agent.name, error = ?e, "scheduler storage failure; this agent admits no work until the store is back");
+                        pause(&host, agent);
                         continue;
                     }
                 };
@@ -1747,9 +1846,25 @@ pub async fn schedule(host: Arc<Host>) {
             tokio::select! { _ = host.scheduler.wake.notified() => {}, _ = tokio::time::sleep(Duration::from_secs(1)) => {} }
             continue;
         };
-        let work = match agent.store.claim(&candidate.command_id).await {
-            Ok(Some(work)) => work,
-            Ok(None) => continue,
+        // Named before the check: a pause that begins now either sees this claim or stops it.
+        host.scheduler.set_claiming(Some(&candidate.command_id));
+        if !agent.admits() {
+            host.scheduler.set_claiming(None);
+            continue;
+        }
+        let claimed = agent.store.claim(&candidate.command_id).await;
+        if !matches!(claimed, Ok(Some(_))) {
+            host.scheduler.set_claiming(None);
+        }
+        let work = match claimed {
+            Ok(Some(work)) => {
+                failed_claims.remove(&candidate.command_id);
+                work
+            }
+            Ok(None) => {
+                failed_claims.remove(&candidate.command_id);
+                continue;
+            }
             Err(StoreError::QuotaExceeded) => {
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 continue;
@@ -1766,8 +1881,24 @@ pub async fn schedule(host: Arc<Host>) {
                 continue;
             }
             Err(e) => {
-                tracing::error!(agent = %agent.name, error = ?e, "claim failed; this agent stops admitting work");
-                agent.accepting.store(false, Ordering::SeqCst);
+                let tries = failed_claims
+                    .entry(candidate.command_id.clone())
+                    .or_default();
+                *tries += 1;
+                // The store works but for this one message, which would hold up every other.
+                if *tries >= COMMAND_TRIES
+                    && agent
+                        .store
+                        .refuse(&candidate.command_id, UNSAVEABLE)
+                        .await
+                        .is_ok()
+                {
+                    failed_claims.remove(&candidate.command_id);
+                    tracing::error!(agent = %agent.name, command_id = %candidate.command_id, error = ?e, "a message couldn't be started; it failed alone");
+                    continue;
+                }
+                tracing::error!(agent = %agent.name, error = ?e, "claim failed; this agent admits no work until the store is back");
+                pause(&host, &agent);
                 continue;
             }
         };
@@ -1800,6 +1931,7 @@ pub async fn schedule(host: Arc<Host>) {
             r.served.insert(work.scope.tenant_id.clone(), tick);
             r.tokens.insert(work.command_id.clone(), token.clone());
             r.agents.insert(work.command_id.clone(), agent.name.clone());
+            r.claiming = None;
         }
         tasks.spawn(process(host.clone(), agent, work, token));
     }

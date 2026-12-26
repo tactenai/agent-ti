@@ -195,6 +195,36 @@ async fn a_restart_queues_only_its_own_runs_again() {
     testing::drop_schema(&url, &agent).await;
 }
 
+/// A claim whose commit's answer was lost leaves a command running that nobody runs. Only that one
+/// goes back on the queue: not one this process runs, another replica's, or a successor's.
+#[tokio::test]
+async fn only_a_command_nobody_runs_is_queued_again() {
+    let Some((url, agent, a, b)) = pair().await else {
+        return;
+    };
+    let mut claimed = vec![];
+    for (id, store) in [("ti.r0.6", &a), ("ti.r0.7", &a), ("ti.r1.8", &b)] {
+        store.create(create(id)).await.unwrap();
+        store.admit(submit(id, id)).await.unwrap();
+        claimed.push(claim_next(store).await.unwrap());
+    }
+    let live = [claimed[0].command_id.clone()];
+    assert_eq!(a.requeue_orphans(&live).await.unwrap(), 1);
+    let again = claim_next(&a).await.unwrap();
+    assert_eq!(again.command_id, claimed[1].command_id);
+    a.finish(&claimed[0], done("still mine")).await.unwrap();
+
+    let c = AgentStore::open_postgres(&url, &agent, limits())
+        .await
+        .unwrap();
+    c.register("r0").await.unwrap();
+    assert_eq!(a.requeue_orphans(&[]).await.unwrap(), 0);
+    for store in [a, b, c] {
+        store.close().await;
+    }
+    testing::drop_schema(&url, &agent).await;
+}
+
 async fn wait(n: &mut Notices) -> Notice {
     tokio::time::timeout(std::time::Duration::from_secs(5), n.next())
         .await

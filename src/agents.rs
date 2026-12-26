@@ -58,8 +58,12 @@ pub struct Agent {
     pub plugins: Vec<Arc<dyn Plugin>>,
     /// The system prompt sections of each profile.
     pub instructions: BTreeMap<String, Vec<String>>,
-    /// False after a storage failure: this agent stops admitting work, the others carry on.
+    /// False for good once another process took this replica's name on a shared store: this agent
+    /// stops admitting work, the others carry on.
     pub accepting: AtomicBool,
+    /// True from a storage failure until the store takes writes again (`worker::pause`): this
+    /// agent admits and starts nothing meanwhile, the others carry on.
+    pub paused: AtomicBool,
     pub grants: Option<Arc<crate::grants::GrantBroker>>,
     pub tenant_skills: Option<Arc<crate::tenant_skills::TenantSkills>>,
     pub tenant_connectors: Option<Arc<crate::tenant_connectors::TenantConnectors>>,
@@ -175,6 +179,11 @@ fn meta_tools() -> Vec<ToolEntry> {
     ]
 }
 impl Agent {
+    /// Whether this agent takes and starts work: its name is still its own, and its store works.
+    pub fn admits(&self) -> bool {
+        self.accepting.load(std::sync::atomic::Ordering::SeqCst)
+            && !self.paused.load(std::sync::atomic::Ordering::SeqCst)
+    }
     pub async fn load(host: &HostConfig, snapshot: Snapshot) -> Result<Self, String> {
         Self::load_with(host, snapshot, &plugins::PluginCatalog::builtin()).await
     }
@@ -495,6 +504,7 @@ impl Agent {
             plugins: loaded,
             instructions,
             accepting: AtomicBool::new(true),
+            paused: AtomicBool::new(false),
             catalog: RwLock::new(Catalog {
                 meta_tools: meta,
                 person_only: vec![false; config.mcp_servers.len()],

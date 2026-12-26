@@ -103,4 +103,29 @@ impl AgentStore {
         tx.commit().await.map_err(db)?;
         Ok(n)
     }
+    /// Puts back on the queue the commands this process holds but isn't running, `live` being the
+    /// ones it is: a claim or an ending whose commit failed, or whose answer was lost. Does
+    /// nothing once another process has taken the name over.
+    pub async fn requeue_orphans(&self, live: &[String]) -> StoreResult<u64> {
+        let Some((name, incarnation)) = self.replica.get() else {
+            return Ok(0);
+        };
+        let live = encode(&live)?;
+        let mut conn = self.begin().await?;
+        let mut tx = conn.begin_with(self.begin.clone()).await.map_err(db)?;
+        let n = sqlx::query(
+            "UPDATE commands SET status='queued',stalls=stalls+1 WHERE status='running' AND runner=$1 \
+             AND EXISTS(SELECT 1 FROM replicas WHERE instance=$1 AND incarnation=$2) \
+             AND command_id NOT IN (SELECT value FROM json_each($3))",
+        )
+        .bind(name)
+        .bind(incarnation)
+        .bind(live)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?
+        .rows_affected();
+        tx.commit().await.map_err(db)?;
+        Ok(n)
+    }
 }

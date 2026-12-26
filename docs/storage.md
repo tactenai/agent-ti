@@ -19,7 +19,7 @@ Each agent has its own SQLite file, holding every tenant's sessions of that agen
 - Files live in the host file's `storage.dir`, as `<agent>.sqlite`. Adding an agent to a host adds a file; moving an agent to another host moves its file.
 - WAL, `synchronous=FULL`, foreign keys, numbered migrations under `crates/agent-ti-store/migrations/sqlite`.
 - Short `BEGIN IMMEDIATE` write transactions; no transaction spans a model call, tool call or client stream.
-- Each file has one writer. Writes are admitted by count and bytes, so a burst returns 429 instead of growing memory. A storage error stops admission; work isn't continued from memory.
+- Each file has one writer. Writes are admitted by count and bytes, so a burst returns 429 instead of growing memory. A storage error [pauses the agent](#when-the-store-fails); new work isn't taken into memory.
 - A small read pool next to the single writer, so SSE catch-up and listings don't queue behind writes.
 
 The runtime calls domain operations (`create`, `admit`, `claim`, `prepare`, `record`, `finish`, `cancel`, `events`, …), not SQL, and doesn't know which store is under them: one `AgentStore` runs on SQLite or Postgres through sqlx's `Any` driver, with the same SQL for both (`$n` placeholders, which SQLite reads too). Postgres's schema defines SQLite's `json_valid`, `json_extract` and `json_each` for that SQL, and integers are `BIGINT`. Every operation takes the tenant, agent and user scope; another user's session returns not found.
@@ -110,6 +110,19 @@ With `storage.kind: postgres`, every agent a process runs keeps its own schema, 
 - **The archive.** One replica ships the outbox at a time, holding a session-level advisory lock. Each replica follows its own lifecycle feed; a deletion another already applied is a no-op it still confirms. A replica of a shared store needs no drain.
 - **Moving a store.** `agent-ti store copy <host.json> <agent> <file.sqlite>` copies an agent's SQLite file, with its process stopped, into an empty schema in one transaction, keeping every ID.
 - **Backups** are the database's, as for every other t10 service; the `backup` setting is for SQLite only.
+
+## When the store fails
+
+The same on SQLite and Postgres. When reading the queue, claiming a command or storing a run's end fails, the agent pauses: `session.create` and `session.prompt` answer 503, `/readyz` answers 503, and nothing new starts. Other agents in the process carry on. Every second it tries a write, its own heartbeat. Once one succeeds:
+
+- commands the store says this process runs, but which it doesn't, go back on the queue: a claim or an ending whose commit's answer was lost;
+- the agent admits work again, with no restart.
+
+An answer already made waits in memory and is stored then, without asking the model again. On Postgres that lasts until the lease lapses; after that the run is queued again and replays its recorded steps.
+
+A command whose claim or ending still fails after five tries on a store that otherwise works fails alone, and says so in its conversation, so it can't hold up the others.
+
+One stop is for good: a process that finds its replica name taken by a newer one never takes work again.
 
 ## Compaction
 
