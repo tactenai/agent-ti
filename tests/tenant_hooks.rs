@@ -183,7 +183,7 @@ async fn modules(State(f): State<Fakes>, Json(body): Json<Value>) -> Response {
     let tools = json!([
         tool(
             "refund_create",
-            json!({"type": "object", "properties": {"amount": {"type": "integer"}, "note": {"type": "string"}}, "required": ["amount"]})
+            json!({"type": "object", "properties": {"amount": {"type": "integer"}, "note": {"type": "string"}, "details": {"type": "object"}}, "required": ["amount"]})
         ),
         tool("customer_get", json!({"type": "object"})),
     ]);
@@ -736,6 +736,26 @@ async fn changed_arguments_are_checked_again() {
         assert!(f.tool_result().contains(why), "{}", f.tool_result());
         assert_eq!(f.made().len(), 1, "the tool ran");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_nested_object_the_model_quoted_is_read_as_one() {
+    let ti = ti().await;
+    let f = &ti.fakes;
+    f.bind(json!([on_refunds(json!({}))]));
+    f.answer("check_refund", &[json!({"decision": "allow"})]);
+    f.refund(json!({"amount": 5, "note": "{\"a\": 1}", "details": "{\"reason\": \"late\"}"}));
+    ti.turn().await;
+    let meant = json!({"amount": 5, "note": "{\"a\": 1}", "details": {"reason": "late"}});
+    assert_eq!(f.asked()[0]["arguments"]["arguments"], meant);
+    assert_eq!(f.made()[0]["arguments"], meant);
+
+    // Text that isn't an object is still refused.
+    let session = ti.session("u2", json!({})).await;
+    f.refund(json!({"amount": 5, "details": "late"}));
+    ti.finish("u2", &session).await;
+    assert!(f.tool_result().contains("Invalid arguments"));
+    assert_eq!(f.made().len(), 1, "the tool ran");
 }
 
 #[tokio::test(flavor = "multi_thread")]

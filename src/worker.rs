@@ -1029,6 +1029,13 @@ impl ToolPort for Journal {
                         return Ok(outcome);
                     }
                     let mut call = call;
+                    // Before any check, so the checks read what the tool would get.
+                    if let Some(tool) = &tool
+                        && !tool.validator.is_valid(&call.arguments)
+                        && crate::arguments::unquote(&tool.schema, &mut call.arguments)
+                    {
+                        tracing::info!(agent = %self.agent.name, tool = %call.name, "the model quoted a nested argument; read as JSON");
+                    }
                     if let Some(reason) = self.platform_checks(&mut call).await {
                         break 'run ToolOutcome::error(reason);
                     }
